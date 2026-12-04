@@ -1,6 +1,7 @@
 """
 Multi-Datei Builder -> CLI/Test -> Supervisor-Loop (max. 3 Versuche).
-Erlaubt Änderungen an Dateien innerhalb des Projektverzeichnisses (ohne .venv/.git/__pycache__/data).
+Erlaubt Änderungen an Dateien innerhalb des Projektverzeichnisses
+(außer .venv, venv, env, .env, __pycache__, .git, .pytest_cache, data, node_modules).
 """
 import difflib
 import json
@@ -18,21 +19,38 @@ DATA_CONFIG = BASE / "data" / "config.json"
 REQ_FILE = BASE / "requirements.md"
 MAX_ATTEMPTS = 3
 ALLOWED_EXECUTABLES = {"python", "python.exe", "pytest", "git", "npm", "node"}
-IGNORED_DIRS = {".venv", "venv", "env", ".env", "__pycache__", ".git", ".pytest_cache", "data", "node_modules"}
+IGNORED_DIRS = {
+    ".venv",
+    "venv",
+    "env",
+    ".env",
+    "__pycache__",
+    ".git",
+    ".pytest_cache",
+    "data",
+    "node_modules",
+}
 
 
 def load_llm_settings() -> tuple[str, str, str]:
-    cfg = {}
+    cfg: dict = {}
     if DATA_CONFIG.exists():
         try:
             cfg = json.loads(DATA_CONFIG.read_text(encoding="utf-8"))
         except Exception:
             cfg = {}
-    api_key = cfg.get("api_key") or os.environ.get("GROQ_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    api_key = (
+        cfg.get("api_key")
+        or os.environ.get("GROQ_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or ""
+    )
     base_url = (cfg.get("base_url") or "https://api.groq.com/openai/v1").strip()
     model = (cfg.get("model") or "openai/gpt-oss-120b").strip()
     if not api_key:
-        raise RuntimeError("Kein API-Key gefunden (data/config.json, GROQ_API_KEY oder OPENAI_API_KEY).")
+        raise RuntimeError(
+            "Kein API-Key gefunden (data/config.json, GROQ_API_KEY oder OPENAI_API_KEY)."
+        )
     return api_key, base_url, model
 
 
@@ -52,11 +70,15 @@ def resolve_safe_project_file(rel_or_abs_path: str, allowed_root: Path = BASE) -
     candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
 
     if not candidate.is_relative_to(root) or candidate == root:
-        raise ValueError(f"Pfad außerhalb des erlaubten Verzeichnisses '{root}': {rel_or_abs_path}")
+        raise ValueError(
+            f"Pfad außerhalb des erlaubten Verzeichnisses '{root}': {rel_or_abs_path}"
+        )
 
     rel_parts = candidate.relative_to(root).parts
     if any(part.lower() in IGNORED_DIRS for part in rel_parts):
-        raise ValueError(f"Pfad liegt in einem geschützten Ordner: {rel_or_abs_path}")
+        raise ValueError(
+            f"Pfad liegt in einem geschützten Ordner: {rel_or_abs_path}"
+        )
 
     return candidate
 
@@ -140,7 +162,10 @@ def run_cli_checks(
             f"[CMD: {' '.join(res.command)} | exit={res.returncode} | "
             f"duration={res.duration_sec:.2f}s | ok={res.ok}]"
         )
-        body = "\n".join(part for part in (res.stdout.strip(), res.stderr.strip()) if part) or "(keine Ausgabe)"
+        body = (
+            "\n".join(part for part in (res.stdout.strip(), res.stderr.strip()) if part)
+            or "(keine Ausgabe)"
+        )
         sections.append(f"{header}\n{body}")
         if not res.ok:
             all_ok = False
@@ -158,7 +183,7 @@ def call_builder(
     file_contexts: dict[str, str],
     feedback: str,
 ) -> str:
-    ctx_parts = []
+    ctx_parts: list[str] = []
     for rel_path, content in file_contexts.items():
         ctx_parts.append(f"=== FILE: {rel_path} ===\n```\n{content}\n```")
     ctx_text = "\n\n".join(ctx_parts) if ctx_parts else "(Noch keine Datei-Inhalte geladen)"
@@ -181,7 +206,7 @@ def call_builder(
             },
             {
                 "role": "user",
-                content": (
+                "content": (
                     f"## Anforderungen\n{requirements}\n\n"
                     f"## Verfügbare Dateien im Verzeichnis\n{', '.join(project_files[:80])}\n\n"
                     f"## Konkrete Aufgabe\n{task}\n\n"
@@ -194,7 +219,13 @@ def call_builder(
     return resp.choices[0].message.content or ""
 
 
-def call_supervisor(client: OpenAI, model: str, requirements: str, diff_text: str, check_output: str) -> tuple[bool, str]:
+def call_supervisor(
+    client: OpenAI,
+    model: str,
+    requirements: str,
+    diff_text: str,
+    check_output: str,
+) -> tuple[bool, str]:
     resp = client.chat.completions.create(
         model=model,
         max_tokens=1000,
@@ -218,7 +249,9 @@ def call_supervisor(client: OpenAI, model: str, requirements: str, diff_text: st
         ],
     )
     text = (resp.choices[0].message.content or "").strip()
-    passed = bool(re.search(r"^VERDICT:\s*PASS\b", text, flags=re.MULTILINE | re.IGNORECASE))
+    passed = bool(
+        re.search(r"^VERDICT:\s*PASS\b", text, flags=re.MULTILINE | re.IGNORECASE)
+    )
     return passed, text
 
 
@@ -242,20 +275,27 @@ def run_loop(
         try:
             p = resolve_safe_project_file(h, root)
             if p.is_file():
-                initial_contexts[str(p.relative_to(root)).replace("\\", "/")] = p.read_text(encoding="utf-8")
+                initial_contexts[str(p.relative_to(root)).replace("\\", "/")] = p.read_text(
+                    encoding="utf-8"
+                )
         except Exception:
             continue
 
     feedback = ""
-    fallback_file = (hint_files[0] if hint_files else "app.py")
+    fallback_file = hint_files[0] if hint_files else "app.py"
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         print(f"\n=== Versuch {attempt}/{MAX_ATTEMPTS} ===")
-        raw_out = call_builder(client, model, task, requirements, project_files, initial_contexts, feedback)
+        raw_out = call_builder(
+            client, model, task, requirements, project_files, initial_contexts, feedback
+        )
         file_updates = extract_file_blocks(raw_out, fallback_rel_path=fallback_file)
 
         if not file_updates:
-            feedback = "Der Builder hat keinen gültigen Codeblock geliefert. Nutze === FILE: pfad === mit ```...```."
+            feedback = (
+                "Der Builder hat keinen gültigen Codeblock geliefert. "
+                "Nutze === FILE: pfad === mit ```...```."
+            )
             print(feedback)
             continue
 
@@ -283,17 +323,20 @@ def run_loop(
             )
 
         diff_text = "\n".join(diff_parts)
-        checks_ok, check_output = run_cli_checks(modified_paths, allowed_root=root, extra_commands=extra_commands)
+        checks_ok, check_output = run_cli_checks(
+            modified_paths, allowed_root=root, extra_commands=extra_commands
+        )
         print(check_output)
 
-        sup_ok, sup_report = call_supervisor(client, model, requirements, diff_text, check_output)
+        sup_ok, sup_report = call_supervisor(
+            client, model, requirements, diff_text, check_output
+        )
         print(f"[Supervisor]\n{sup_report}")
 
         if checks_ok and sup_ok:
             print(f"\nERFOLG in Versuch {attempt}. Änderungen behalten.")
             return
 
-        # Rollback aller Dateien dieses Versuchs
         for p, old_c in snapshots.items():
             if old_c is None:
                 if p.exists():
@@ -303,7 +346,9 @@ def run_loop(
 
         feedback = f"CLI-Checks OK: {checks_ok}\n{check_output}\n\nSupervisor:\n{sup_report}"
 
-    print(f"\nABBRUCH nach {MAX_ATTEMPTS} Versuchen. Alle Änderungen wurden zurückgesetzt.")
+    print(
+        f"\nABBRUCH nach {MAX_ATTEMPTS} Versuchen. Alle Änderungen wurden zurückgesetzt."
+    )
 
 
 if __name__ == "__main__":
