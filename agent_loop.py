@@ -579,7 +579,7 @@ def run_loop(
 
         feedback = f"CLI-Checks OK: {checks_ok}\n{check_output}"
         if attempt < MAX_ATTEMPTS:
-            time.sleep(2)
+            time.sleep(2) #test
 
     print(
         f"\nABBRUCH nach {MAX_ATTEMPTS} Versuchen. Alle Änderungen wurden zurückgesetzt."
