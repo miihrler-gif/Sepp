@@ -13,7 +13,7 @@ from pathlib import Path
 
 log = logging.getLogger("coding_agent.cli")
 
-DEFAULT_WORKDIR = Path(r"C:\dev\coding-agent")
+DEFAULT_WORKDIR = Path(r"C:\dev\Sepp")
 DEFAULT_TIMEOUT_SEC = 60
 MAX_OUTPUT_CHARS = 12_000
 
