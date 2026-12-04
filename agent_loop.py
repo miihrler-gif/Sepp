@@ -24,8 +24,8 @@ BASE = DEFAULT_WORKDIR.resolve()
 DATA_CONFIG = BASE / "data" / "config.json"
 REQ_FILE = BASE / "requirements.md"
 MAX_ATTEMPTS = 3
-MAX_CONTEXT_LINES = 400
-MAX_FILE_LIST = 30
+MAX_CONTEXT_LINES = 120
+MAX_FILE_LIST = 15
 SMOKE_PORT = 8001
 SMOKE_STARTUP_TIMEOUT_SEC = 10.0
 
@@ -67,12 +67,8 @@ def load_llm_settings() -> tuple[str, str, str]:
 
 def load_requirements() -> str:
     if REQ_FILE.exists():
-        return REQ_FILE.read_text(encoding="utf-8")[:1500]
-    return (
-        "- Code muss syntaktisch gültig sein und die App muss ohne Startup-Fehler starten.\n"
-        "- Bestehenden Code nicht löschen, außer es wird explizit verlangt.\n"
-    )
-
+        return REQ_FILE.read_text(encoding="utf-8")[:500]
+    return "- Code muss syntaktisch gültig sein und ohne Startup-Fehler starten."
 
 def resolve_safe_project_file(rel_or_abs_path: str, allowed_root: Path = BASE) -> Path:
     """Stellt sicher, dass die Zieldatei innerhalb von allowed_root und nicht in Ignorier-Ordnern liegt."""
@@ -111,15 +107,12 @@ def _trim_lines(content: str, max_lines: int = MAX_CONTEXT_LINES) -> str:
     lines = content.splitlines()
     if len(lines) <= max_lines:
         return content
-    kept = "\n".join(lines[:max_lines])
-    return f"{kept}\n... (gekürzt: {len(lines) - max_lines} weitere Zeilen)"
-
-
-def _normalize_code(code: str) -> str:
-    cleaned = code.lstrip("\r\n")
-    if cleaned and not cleaned.endswith("\n"):
-        cleaned += "\n"
-    return cleaned
+    head_count = max(40, int(max_lines * 0.65))
+    tail_count = max(25, max_lines - head_count)
+    head = "\n".join(lines[:head_count])
+    tail = "\n".join(lines[-tail_count:])
+    omitted = len(lines) - head_count - tail_count
+    return f"{head}\n\n... ({omitted} Zeilen ausgelassen) ...\n\n{tail}"
 
 
 def _apply_search_replace_blocks(original: str, patch_body: str) -> str:
@@ -136,19 +129,40 @@ def _apply_search_replace_blocks(original: str, patch_body: str) -> str:
     for m in matches:
         search_block = m.group(1)
         replace_block = m.group(2)
+
         if search_block in updated:
             updated = updated.replace(search_block, replace_block, 1)
-        else:
-            # Toleranter Fallback: führende/nachfolgende Leerzeilen normalisieren
-            norm_search = search_block.strip("\r\n")
-            if norm_search in updated:
-                updated = updated.replace(norm_search, replace_block.strip("\r\n"), 1)
-            else:
-                raise ValueError(
-                    f"SEARCH-Block nicht in Zieldatei gefunden:\n{search_block[:300]}"
-                )
+            continue
+
+        norm_search = search_block.strip("\r\n")
+        if norm_search in updated:
+            updated = updated.replace(norm_search, replace_block.strip("\r\n"), 1)
+            continue
+
+        # Fallback: Leerzeichen/Zeilenumbrüche flexibel matchen
+        escaped = re.escape(norm_search.strip())
+        flex_pattern = re.sub(r"(?:\\\s+|\s+)", r"\\s+", escaped)
+        flex_match = re.search(flex_pattern, updated)
+        if flex_match:
+            updated = (
+                updated[: flex_match.start()]
+                + replace_block.strip("\r\n")
+                + updated[flex_match.end() :]
+            )
+            continue
+
+        raise ValueError(
+            f"SEARCH-Block nicht in Zieldatei gefunden:\n{search_block[:300]}"
+        )
+
     return _normalize_code(updated)
 
+
+def _normalize_code(code: str) -> str:
+    cleaned = code.lstrip("\r\n")
+    if cleaned and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    return cleaned
 
 def extract_file_updates(
     raw: str,
@@ -405,7 +419,7 @@ def call_builder(
             },
             {
                 "role": "user",
-                content": (
+                "content": (
                     f"## Anforderungen\n{requirements}\n\n"
                     f"## Dateien im Verzeichnis\n{', '.join(project_files[:MAX_FILE_LIST])}\n\n"
                     f"## Aufgabe\n{task}\n\n"

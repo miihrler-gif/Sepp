@@ -32,7 +32,7 @@ from agent_loop import (  # noqa: E402
     REQ_FILE,
     call_builder,
     call_supervisor,
-    extract_file_blocks,
+    extract_file_updates,
     list_editable_files,
     load_llm_settings,
     load_requirements,
@@ -370,7 +370,7 @@ def _run_agent_background(task: str, target_dir: str, hint_files: list[str], ext
                 agent_state["status"] = f"Versuch {attempt}/{MAX_ATTEMPTS}: Builder arbeitet …"
 
             raw_out = call_builder(client, model, task, requirements, project_files, initial_contexts, feedback)
-            file_updates = extract_file_blocks(raw_out, fallback_rel_path=fallback_file)
+            file_updates = extract_file_updates(raw_out, fallback_rel_path=fallback_file)
 
             if not file_updates:
                 feedback = "Kein gültiger Codeblock erkannt. Nutze === FILE: pfad === mit ```...```."
@@ -612,5 +612,16 @@ def exec_cli(req: CliRequest):
 
 
 if __name__ == "__main__":
+    # Spring‑Boot‑ähnliche Start‑Log‑Ausgabe
+    log.info(
+        "====================================================================="
+    )
+    log.info(
+        "🚀  RAG‑Assistant gestartet – bereit unter http://127.0.0.1:8000"
+    )
+    log.info(
+        "====================================================================="
+    )
+    # Öffnet nach kurzer Verzögerung automatisch das UI im Browser
     threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:8000")).start()
     uvicorn.run(app, host="127.0.0.1", port=8000)
