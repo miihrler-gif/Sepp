@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+numpy
+sentence-transformers
+openai
+pypdf
+python-docx
+python-pptx
+beautifulsoup4

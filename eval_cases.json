@@ -1,0 +1,8 @@
+[
+  {
+    "id": "q1",
+    "question": "Welche Hauptpunkte werden im Projektbericht genannt?",
+    "expected_source": "bericht.pdf",
+    "must_contain": ["Projekt", "Ziel"]
+  }
+]
