@@ -1,7 +1,8 @@
 """
 Prototyping Builder -> CLI/Smoke-Start-Loop (max. 3 Versuche, ohne Supervisor).
-Startet die aktualisierte App nach den Checks kurz auf einem separaten Port (Standard: 8001),
-prüft ob sie ohne Startup-Fehler hochkommt, und beendet den Test-Prozess wieder.
+Unterstützt sowohl vollständige Dateiblöcke (=== FILE: ... ===) als auch
+gezielte SEARCH/REPLACE-Patches (=== PATCH: ... ===), damit lange Dateien
+wie app.py nicht unvollständig abgeschnitten werden.
 """
 import difflib
 import json
@@ -23,8 +24,8 @@ BASE = DEFAULT_WORKDIR.resolve()
 DATA_CONFIG = BASE / "data" / "config.json"
 REQ_FILE = BASE / "requirements.md"
 MAX_ATTEMPTS = 3
-MAX_CONTEXT_LINES = 220
-MAX_FILE_LIST = 25
+MAX_CONTEXT_LINES = 400
+MAX_FILE_LIST = 30
 SMOKE_PORT = 8001
 SMOKE_STARTUP_TIMEOUT_SEC = 10.0
 
@@ -69,7 +70,7 @@ def load_requirements() -> str:
         return REQ_FILE.read_text(encoding="utf-8")[:1500]
     return (
         "- Code muss syntaktisch gültig sein und die App muss ohne Startup-Fehler starten.\n"
-        "- Änderungen sollen innerhalb des Projektverzeichnisses bleiben.\n"
+        "- Bestehenden Code nicht löschen, außer es wird explizit verlangt.\n"
     )
 
 
@@ -121,23 +122,78 @@ def _normalize_code(code: str) -> str:
     return cleaned
 
 
-def extract_file_blocks(raw: str, fallback_rel_path: str = "app.py") -> dict[str, str]:
-    """Extrahiert Dateiblöcke aus Builder-Antworten, auch wenn das schließende ``` fehlt."""
+def _apply_search_replace_blocks(original: str, patch_body: str) -> str:
+    """Wendet ein oder mehrere <<<<<<< SEARCH / ======= / >>>>>>> REPLACE Blöcke an."""
+    pattern = re.compile(
+        r"<{5,}\s*SEARCH\s*\r?\n(.*?)\r?\n={5,}\s*\r?\n(.*?)\r?\n>{5,}\s*REPLACE",
+        flags=re.DOTALL,
+    )
+    matches = list(pattern.finditer(patch_body))
+    if not matches:
+        raise ValueError("Keine gültigen SEARCH/REPLACE-Blöcke im Patch gefunden.")
+
+    updated = original
+    for m in matches:
+        search_block = m.group(1)
+        replace_block = m.group(2)
+        if search_block in updated:
+            updated = updated.replace(search_block, replace_block, 1)
+        else:
+            # Toleranter Fallback: führende/nachfolgende Leerzeilen normalisieren
+            norm_search = search_block.strip("\r\n")
+            if norm_search in updated:
+                updated = updated.replace(norm_search, replace_block.strip("\r\n"), 1)
+            else:
+                raise ValueError(
+                    f"SEARCH-Block nicht in Zieldatei gefunden:\n{search_block[:300]}"
+                )
+    return _normalize_code(updated)
+
+
+def extract_file_updates(
+    raw: str,
+    allowed_root: Path = BASE,
+    fallback_rel_path: str = "app.py",
+) -> dict[str, str]:
+    """
+    Liefert {rel_path: neuer_vollständiger_inhalt} sowohl für:
+    - === PATCH: pfad === (mit <<<<<<< SEARCH / ======= / >>>>>>> REPLACE)
+    - === FILE: pfad === (vollständiger Dateiinhalt)
+    """
     if not raw or not raw.strip():
         return {}
 
     updates: dict[str, str] = {}
-    header_re = re.compile(
+
+    # 1. PATCH-Blöcke verarbeiten
+    patch_header_re = re.compile(
+        r"^===\s*PATCH:\s*`?([^\r\n=`]+?)`?\s*===[ \t]*\r?$",
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+    patch_headers = list(patch_header_re.finditer(raw))
+    if patch_headers:
+        for idx, m in enumerate(patch_headers):
+            rel_path = m.group(1).strip().replace("\\", "/")
+            start = m.end()
+            end = patch_headers[idx + 1].start() if idx + 1 < len(patch_headers) else len(raw)
+            body = raw[start:end]
+            target_p = resolve_safe_project_file(rel_path, allowed_root)
+            current_text = target_p.read_text(encoding="utf-8") if target_p.exists() else ""
+            updates[rel_path] = _apply_search_replace_blocks(current_text, body)
+
+    # 2. FILE-Blöcke verarbeiten (falls nicht schon durch PATCH abgedeckt)
+    file_header_re = re.compile(
         r"^===\s*FILE:\s*`?([^\r\n=`]+?)`?\s*===[ \t]*\r?$",
         flags=re.MULTILINE | re.IGNORECASE,
     )
-    headers = list(header_re.finditer(raw))
-
-    if headers:
-        for idx, m in enumerate(headers):
+    file_headers = list(file_header_re.finditer(raw))
+    if file_headers:
+        for idx, m in enumerate(file_headers):
             rel_path = m.group(1).strip().replace("\\", "/")
+            if rel_path in updates:
+                continue
             start = m.end()
-            end = headers[idx + 1].start() if idx + 1 < len(headers) else len(raw)
+            end = file_headers[idx + 1].start() if idx + 1 < len(file_headers) else len(raw)
             body = raw[start:end].strip()
 
             fence_match = re.search(
@@ -151,9 +207,17 @@ def extract_file_blocks(raw: str, fallback_rel_path: str = "app.py") -> dict[str
 
             if rel_path and code.strip():
                 updates[rel_path] = _normalize_code(code)
-        if updates:
-            return updates
 
+    if updates:
+        return updates
+
+    # 3. Fallback: Falls nur <<<<<<< SEARCH / ======= / >>>>>>> REPLACE ohne Header kam
+    if "<<<<<<< SEARCH" in raw and ">>>>>>> REPLACE" in raw:
+        target_p = resolve_safe_project_file(fallback_rel_path, allowed_root)
+        current_text = target_p.read_text(encoding="utf-8") if target_p.exists() else ""
+        return {fallback_rel_path.replace("\\", "/"): _apply_search_replace_blocks(current_text, raw)}
+
+    # 4. Fallback: Einzelner ```...```-Block als neue/vollständige Datei
     single_fence = re.search(
         r"```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)(?:```|\Z)",
         raw,
@@ -178,7 +242,6 @@ def _http_ok(url: str, timeout: float = 1.0) -> bool:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             return 200 <= resp.status < 500
     except urllib.error.HTTPError as exc:
-        # 404/401/etc. heißt Server läuft, aber kein 5xx-Crash
         return exc.code < 500
     except Exception:
         return False
@@ -197,10 +260,8 @@ def run_app_smoke_test(
     if not app_file.is_file():
         return False, f"[SMOKE-START] app.py nicht gefunden unter {app_file}"
 
-    # Startet Uvicorn direkt auf dem alternativen Port, ohne den bestehenden Server auf 8000 zu stören
-    # und ohne beim Testen automatisch ein Browserfenster zu öffnen.
     bootstrap_code = (
-        "import os, uvicorn; "
+        "import uvicorn; "
         "import app as app_mod; "
         f"uvicorn.run(app_mod.app, host='127.0.0.1', port={int(port)}, log_level='warning')"
     )
@@ -231,9 +292,9 @@ def run_app_smoke_test(
                 reason = f"Prozess vorzeitig beendet (exit={exit_code}).\n{combined}"
                 break
 
-            if _is_port_open("127.0.0.1", port) and _http_ok(f"[http://127.0.0.1](http://127.0.0.1):{port}/api/config"):
+            if _is_port_open("127.0.0.1", port) and _http_ok(f"http://127.0.0.1:{port}/api/config"):
                 started_ok = True
-                reason = f"App erfolgreich auf [http://127.0.0.1](http://127.0.0.1):{port} gestartet."
+                reason = f"App erfolgreich auf http://127.0.0.1:{port} gestartet."
                 break
 
             time.sleep(0.25)
@@ -328,18 +389,23 @@ def call_builder(
                 "role": "system",
                 "content": (
                     "Du bist ein präziser Coding-Builder im Prototyping-Modus. "
-                    "Du darfst Dateien im Projektverzeichnis bearbeiten oder neu anlegen. "
-                    "Gib jede geänderte/neue Datei in diesem Format aus:\n"
-                    "=== FILE: relativer/pfad.ext ===\n"
+                    "Ändere bestehende Dateien bevorzugt mit gezielten Patches (kein Rest der Datei weglassen!):\n"
+                    "=== PATCH: relativer/pfad.ext ===\n"
+                    "<<<<<<< SEARCH\n"
+                    "<exakte bestehende Zeilen>\n"
+                    "=======\n"
+                    "<neue/ersetzte Zeilen>\n"
+                    ">>>>>>> REPLACE\n\n"
+                    "Für komplett neue Dateien nutze:\n"
+                    "=== FILE: neuer/pfad.ext ===\n"
                     "```\n"
-                    "<vollständiger oder aktualisierter Dateiinhalt>\n"
-                    "```\n"
-                    "Achte darauf, dass die App danach ohne Import- oder Startup-Fehler startet."
+                    "<vollständiger Inhalt>\n"
+                    "```"
                 ),
             },
             {
                 "role": "user",
-                "content": (
+                content": (
                     f"## Anforderungen\n{requirements}\n\n"
                     f"## Dateien im Verzeichnis\n{', '.join(project_files[:MAX_FILE_LIST])}\n\n"
                     f"## Aufgabe\n{task}\n\n"
@@ -397,12 +463,20 @@ def run_loop(
         raw_out = call_builder(
             client, model, task, requirements, project_files, initial_contexts, feedback
         )
-        file_updates = extract_file_blocks(raw_out, fallback_rel_path=fallback_file)
+
+        try:
+            file_updates = extract_file_updates(
+                raw_out, allowed_root=root, fallback_rel_path=fallback_file
+            )
+        except Exception as exc:
+            feedback = f"Patch/Block konnte nicht angewendet werden: {exc}"
+            print(feedback)
+            continue
 
         if not file_updates:
             feedback = (
-                "Der Builder hat keinen gültigen Codeblock geliefert. "
-                "Nutze === FILE: pfad === mit ```...```."
+                "Der Builder hat keinen gültigen PATCH- oder FILE-Block geliefert. "
+                "Nutze === PATCH: pfad === mit <<<<<<< SEARCH / ======= / >>>>>>> REPLACE."
             )
             print(feedback)
             continue
@@ -466,7 +540,7 @@ def run_loop(
 
 if __name__ == "__main__":
     run_loop(
-        task="Prüfe chunk_text: Wenn size <= 0 ist, soll ValueError geworfen werden.",
+        task="Füge eine coole Log-Nachricht beim Start in app.py ein.",
         target_dir=str(BASE),
         hint_files=["app.py"],
     )
