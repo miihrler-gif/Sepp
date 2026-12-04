@@ -16,6 +16,7 @@
       --accent-hover: #3b78eb;
       --ok: #22c55e;
       --err: #ef4444;
+      --warn: #eab308;
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
     }
@@ -27,7 +28,7 @@
       color: var(--text);
       height: 100vh;
       display: grid;
-      grid-template-columns: 320px 1fr;
+      grid-template-columns: 310px 1fr;
       overflow: hidden;
     }
     aside {
@@ -98,6 +99,7 @@
     .row {
       display: flex;
       gap: 8px;
+      flex-wrap: wrap;
     }
     button {
       background: var(--accent);
@@ -117,6 +119,11 @@
       color: var(--text);
     }
     button.secondary:hover { background: var(--panel); }
+    button.success {
+      background: #16a34a;
+      color: #fff;
+    }
+    button.success:hover { background: #15803d; }
     .status-line {
       font-size: 12px;
       color: var(--muted);
@@ -124,6 +131,7 @@
     }
     .ok-text { color: var(--ok); }
     .err-text { color: var(--err); }
+    .warn-text { color: var(--warn); }
     main {
       display: flex;
       flex-direction: column;
@@ -164,7 +172,7 @@
       gap: 14px;
     }
     .msg {
-      max-width: 820px;
+      max-width: 860px;
       padding: 12px 14px;
       border-radius: 10px;
       line-height: 1.5;
@@ -180,6 +188,7 @@
       align-self: flex-start;
       background: var(--panel);
       border: 1px solid var(--border);
+      width: 100%;
     }
     .sources {
       margin-top: 8px;
@@ -204,8 +213,9 @@
       padding: 12px 18px;
       display: flex;
       gap: 10px;
+      align-items: center;
     }
-    .composer textarea { resize: none; height: 48px; }
+    .composer textarea { resize: none; height: 50px; }
     .scroll-area {
       flex: 1;
       overflow-y: auto;
@@ -215,7 +225,7 @@
       gap: 14px;
     }
     pre {
-      margin: 0;
+      margin: 8px 0 0 0;
       background: #0a0c10;
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -226,15 +236,6 @@
       white-space: pre-wrap;
       line-height: 1.45;
     }
-    .attempt-card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
     .pill {
       display: inline-block;
       font-size: 11px;
@@ -244,7 +245,37 @@
     }
     .pill.pass { background: rgba(34, 197, 94, 0.15); color: var(--ok); }
     .pill.fail { background: rgba(239, 68, 68, 0.15); color: var(--err); }
+    .verify-bar {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
     .quick-cmds { display: flex; flex-wrap: wrap; gap: 6px; }
+    .mini-opts {
+      padding: 8px 18px;
+      background: var(--panel-2);
+      border-top: 1px solid var(--border);
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .mini-opts label {
+      flex-direction: row;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .mini-opts input {
+      padding: 4px 7px;
+      font-size: 12px;
+      width: 200px;
+    }
   </style>
 </head>
 <body>
@@ -290,49 +321,61 @@
     <header>
       <div class="tabs">
         <button class="tab active" data-tab="chat" onclick="switchTab('chat')">1. RAG-Chat</button>
-        <button class="tab" data-tab="agent" onclick="switchTab('agent')">2. Builder-Loop</button>
+        <button class="tab" data-tab="builder" onclick="switchTab('builder')">2. Builder-Chat & App-Start</button>
         <button class="tab" data-tab="cli" onclick="switchTab('cli')">3. CLI-Konsole</button>
       </div>
       <div id="globalInfo" class="status-line">Backend verbunden</div>
     </header>
 
+    <!-- Tab 1: Unverändertes RAG-Chatfenster -->
     <section id="view-chat" class="view active">
       <div id="chatMessages" class="messages">
-        <div class="msg assistant">Bereit. Das Projektverzeichnis ist fest eingestellt – du kannst indexieren, Fragen stellen, den Multi-Datei-Builder starten oder CLI-Befehle ausführen.</div>
+        <div class="msg assistant">Bereit. Im RAG-Chat kannst du Fragen zu deinen indexierten Dokumenten stellen.</div>
       </div>
       <div class="composer">
-        <textarea id="chatInput" placeholder="Frage stellen … (Enter = Senden, Shift+Enter = Umbruch)"></textarea>
+        <textarea id="chatInput" placeholder="Frage an Wissensbasis stellen … (Enter = Senden, Shift+Enter = Umbruch)"></textarea>
         <button id="sendBtn" onclick="sendChat()">Senden</button>
       </div>
     </section>
 
-    <section id="view-agent" class="view">
-      <div class="scroll-area">
-        <div class="card">
-          <h2>Multi-Datei Builder- & Supervisor-Loop (max. 3 Versuche)</h2>
-          <div class="row">
-            <label style="flex:1">Arbeitsverzeichnis (fest im FE)
-              <input id="agentDir" readonly />
-            </label>
-            <label style="flex:1">Start-Dateien als Kontext (optional, Komma-getrennt)
-              <input id="agentHints" value="app.py, cli_runner.py, agent_loop.py, static/index.html" />
-            </label>
-            <label style="flex:1">Zusätzliche Prüf-Befehle (optional, Komma-getrennt)
-              <input id="agentCmds" placeholder="z. B. python -m pytest -q" />
-            </label>
-          </div>
-          <label>Aufgabe (Agent darf alle Dateien in diesem Verzeichnis ändern)
-            <textarea id="agentTask" rows="3" placeholder="Beschreibe die Änderung über alle betroffenen Dateien hinweg …"></textarea>
-          </label>
-          <div class="row" style="align-items:center;">
-            <button id="agentRunBtn" onclick="runAgentLoop()">Loop starten</button>
-            <span id="agentStatusText" class="status-line">Bereit</span>
-          </div>
+    <!-- Tab 2: Neuer Builder-Chat mit automatischem Start auf Port 8001 & Verifikation -->
+    <section id="view-builder" class="view">
+      <div class="verify-bar">
+        <div class="status-line">
+          <strong>Verifikation (Port 8001):</strong>
+          <span id="verifyBadge" class="warn-text">Noch nicht gestartet</span>
+          <a id="verifyLink" href="http://127.0.0.1:8001" target="_blank" style="display:none;color:#7aa8ff;margin-left:8px;">http://127.0.0.1:8001 öffnen ↗</a>
         </div>
-        <div id="agentHistory"></div>
+        <div class="row">
+          <button id="verifyBtn" class="success" onclick="verifyAppNow()">App auf 8001 starten & verifizieren</button>
+          <button id="stopVerifyBtn" class="secondary" onclick="stopVerifyApp()">8001 stoppen</button>
+        </div>
+      </div>
+
+      <div id="builderMessages" class="messages">
+        <div class="msg assistant">Builder-Chat bereit. Schreibe im Prompt, was geändert werden soll (z. B. <em>„Füge eine schöne Start-Log-Nachricht in app.py ein“</em>). Nach der Änderung startet die App automatisch auf <strong>Port 8001</strong>, damit du direkt verifizieren kannst, dass kein Startup-Fehler auftritt. Der normale RAG-Chat auf Tab 1 bleibt davon unberührt.</div>
+      </div>
+
+      <div class="mini-opts">
+        <label>Kontext-Datei:
+          <input id="builderHint" value="app.py" />
+        </label>
+        <label>Prüf-Befehl:
+          <input id="builderCmds" placeholder="optional, z. B. python -m pytest -q" />
+        </label>
+        <label style="cursor:pointer;">
+          <input id="builderKeepSmoke" type="checkbox" checked style="width:auto;" />
+          Nach Erfolg auf Port 8001 aktiv lassen (90s)
+        </label>
+      </div>
+
+      <div class="composer">
+        <textarea id="builderInput" placeholder="Änderungs-Prompt eingeben … (Enter = Senden & App auf 8001 starten)"></textarea>
+        <button id="builderSendBtn" onclick="sendBuilderPrompt()">Ändern & Starten</button>
       </div>
     </section>
 
+    <!-- Tab 3: CLI-Konsole -->
     <section id="view-cli" class="view">
       <div class="scroll-area">
         <div class="card">
@@ -356,10 +399,16 @@
 
   <script>
     const HARDCODED_DIR = "C:\\dev\\Sepp";
-    const chatHistory = [];
+    // Eigenständige Historie nur für Tab 1 (RAG-Chat)
+    const ragChatHistory = [];
+    // Eigenständige Historie nur für Tab 2 (Builder-Chat)
+    const builderChatHistory = [];
+
+    let builderPollTimer = null;
+    let renderedAttemptCount = 0;
+    let pendingAssistantEl = null;
 
     document.getElementById("cfgDir").value = HARDCODED_DIR;
-    document.getElementById("agentDir").value = HARDCODED_DIR;
 
     function switchTab(name) {
       document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
@@ -386,7 +435,7 @@
       } catch (_) {}
 
       pollIndexStatus();
-      pollAgentStatus();
+      pollBuilderStatus(false);
     }
 
     async function saveConfig() {
@@ -455,7 +504,8 @@
       } catch (_) {}
     }
 
-    function appendMessage(role, text, sources = []) {
+    // --- Tab 1: RAG-Chat (unverändert eigenständig) ---
+    function appendRagMessage(role, text, sources = []) {
       const wrap = document.getElementById("chatMessages");
       const div = document.createElement("div");
       div.className = "msg " + role;
@@ -483,24 +533,24 @@
       if (!question) return;
 
       input.value = "";
-      appendMessage("user", question);
+      appendRagMessage("user", question);
       btn.disabled = true;
 
       try {
         const res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question, history: chatHistory }),
+          body: JSON.stringify({ question, history: ragChatHistory }),
         });
         const data = await res.json();
         if (!res.ok) {
-          appendMessage("assistant", "Fehler: " + (data.detail || res.statusText));
+          appendRagMessage("assistant", "Fehler: " + (data.detail || res.statusText));
         } else {
-          appendMessage("assistant", data.answer, data.sources || []);
-          chatHistory.push({ role: "user", content: question }, { role: "assistant", content: data.answer });
+          appendRagMessage("assistant", data.answer, data.sources || []);
+          ragChatHistory.push({ role: "user", content: question }, { role: "assistant", content: data.answer });
         }
       } catch (e) {
-        appendMessage("assistant", "Netzwerkfehler: " + e.message);
+        appendRagMessage("assistant", "Netzwerkfehler: " + e.message);
       } finally {
         btn.disabled = false;
       }
@@ -513,78 +563,196 @@
       }
     });
 
-    async function runAgentLoop() {
-      const task = document.getElementById("agentTask").value.trim();
-      const hint_files = document.getElementById("agentHints").value
-        .split(",").map(s => s.trim()).filter(Boolean);
-      const extra_commands = document.getElementById("agentCmds").value
-        .split(",").map(s => s.trim()).filter(Boolean);
+    // --- Tab 2: Builder-Chat & Port-8001-Verifikation ---
+    function appendBuilderUserPrompt(text) {
+      const wrap = document.getElementById("builderMessages");
+      const div = document.createElement("div");
+      div.className = "msg user";
+      div.textContent = text;
+      wrap.appendChild(div);
 
-      if (!task) return;
-      const res = await fetch("/api/agent/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          task,
-          target_dir: HARDCODED_DIR,
-          hint_files,
-          extra_commands,
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        document.getElementById("agentStatusText").innerHTML = `<span class="err-text">Fehler (${res.status}): ${err.detail || "Start fehlgeschlagen"}</span>`;
-        return;
-      }
-      pollAgentStatus();
+      const assist = document.createElement("div");
+      assist.className = "msg assistant";
+      assist.innerHTML = `<div class="status-line">Starte Builder & Smoke-Test auf Port 8001 …</div><div class="attempts-box"></div>`;
+      wrap.appendChild(assist);
+      wrap.scrollTop = wrap.scrollHeight;
+      pendingAssistantEl = assist;
+      renderedAttemptCount = 0;
     }
 
-    async function pollAgentStatus() {
+    function updateVerifyBar(st) {
+      const badge = document.getElementById("verifyBadge");
+      const link = document.getElementById("verifyLink");
+      if (st.smoke_running) {
+        badge.className = "ok-text";
+        badge.textContent = `Aktiv auf ${st.smoke_url || "http://127.0.0.1:8001"} (ohne Startup-Fehler)`;
+        link.style.display = "inline";
+      } else if (st.passed === true) {
+        badge.className = "ok-text";
+        badge.textContent = "Verifiziert (Test-Instanz beendet)";
+        link.style.display = "none";
+      } else if (st.passed === false || st.error) {
+        badge.className = "err-text";
+        badge.textContent = "Startup-/Check-Fehler oder Rollback";
+        link.style.display = "none";
+      } else {
+        badge.className = "warn-text";
+        badge.textContent = "Bereit für Verifikation auf Port 8001";
+        link.style.display = "none";
+      }
+    }
+
+    async function sendBuilderPrompt() {
+      const input = document.getElementById("builderInput");
+      const btn = document.getElementById("builderSendBtn");
+      const task = input.value.trim();
+      if (!task) return;
+
+      const hint_files = document.getElementById("builderHint").value
+        .split(",").map(s => s.trim()).filter(Boolean);
+      const extra_commands = document.getElementById("builderCmds").value
+        .split(",").map(s => s.trim()).filter(Boolean);
+      const keep_smoke_running = document.getElementById("builderKeepSmoke").checked;
+
+      input.value = "";
+      builderChatHistory.push({ role: "user", content: task });
+      appendBuilderUserPrompt(task);
+      btn.disabled = true;
+
+      try {
+        const res = await fetch("/api/agent/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            task,
+            target_dir: HARDCODED_DIR,
+            hint_files: hint_files.length ? hint_files : ["app.py"],
+            extra_commands,
+            keep_smoke_running,
+          }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          if (pendingAssistantEl) {
+            pendingAssistantEl.querySelector(".status-line").innerHTML =
+              `<span class="err-text">Fehler (${res.status}): ${escapeHtml(err.detail || "Start fehlgeschlagen")}</span>`;
+          }
+          btn.disabled = false;
+          return;
+        }
+        pollBuilderStatus(true);
+      } catch (e) {
+        if (pendingAssistantEl) {
+          pendingAssistantEl.querySelector(".status-line").innerHTML =
+            `<span class="err-text">Netzwerkfehler: ${escapeHtml(e.message)}</span>`;
+        }
+        btn.disabled = false;
+      }
+    }
+
+    async function pollBuilderStatus(fromUserAction) {
       try {
         const res = await fetch("/api/agent/status");
         if (!res.ok) return;
         const st = await res.json();
-        const btn = document.getElementById("agentRunBtn");
-        const statusEl = document.getElementById("agentStatusText");
+        updateVerifyBar(st);
+
+        const btn = document.getElementById("builderSendBtn");
         btn.disabled = !!st.running;
 
-        if (st.error) {
-          statusEl.innerHTML = `<span class="err-text">${st.status}: ${st.error}</span>`;
-        } else if (st.passed === true) {
-          statusEl.innerHTML = `<span class="ok-text">${st.status}</span>`;
-        } else if (st.passed === false) {
-          statusEl.innerHTML = `<span class="err-text">${st.status}</span>`;
-        } else {
-          statusEl.textContent = st.status || "Bereit";
+        if (pendingAssistantEl) {
+          const statusEl = pendingAssistantEl.querySelector(".status-line");
+          const attemptsBox = pendingAssistantEl.querySelector(".attempts-box");
+
+          if (st.error) {
+            statusEl.innerHTML = `<span class="err-text">${escapeHtml(st.status)}: ${escapeHtml(st.error)}</span>`;
+          } else if (st.passed === true) {
+            statusEl.innerHTML = `<span class="ok-text"><strong>${escapeHtml(st.status)}</strong></span>`;
+          } else if (st.passed === false) {
+            statusEl.innerHTML = `<span class="err-text"><strong>${escapeHtml(st.status)}</strong></span>`;
+          } else {
+            statusEl.textContent = st.status || "Läuft …";
+          }
+
+          const hist = st.history || [];
+          if (hist.length > renderedAttemptCount) {
+            for (let i = renderedAttemptCount; i < hist.length; i++) {
+              const item = hist[i];
+              const ok = !!item.checks_ok;
+              const block = document.createElement("div");
+              block.style.marginTop = "10px";
+              block.innerHTML = `
+                <div>
+                  <strong>Versuch ${item.attempt}/${st.max_attempts}</strong>
+                  <span class="pill ${ok ? "pass" : "fail"}">${ok ? "START OK" : "FEHLER"}</span>
+                </div>
+                <pre>${escapeHtml(item.check_output || "")}</pre>
+                <pre>${escapeHtml(item.diff || "(keine Änderungen)")}</pre>
+              `;
+              attemptsBox.appendChild(block);
+            }
+            renderedAttemptCount = hist.length;
+            const wrap = document.getElementById("builderMessages");
+            wrap.scrollTop = wrap.scrollHeight;
+          }
+
+          if (!st.running && (st.passed !== null || st.error)) {
+            builderChatHistory.push({ role: "assistant", content: st.status || "" });
+            pendingAssistantEl = null;
+          }
         }
 
-        const histEl = document.getElementById("agentHistory");
-        histEl.innerHTML = "";
-        (st.history || []).forEach(item => {
-          const card = document.createElement("div");
-          card.className = "attempt-card";
-          const ok = item.checks_ok && item.sup_ok;
-          card.innerHTML = `
-            <div class="row" style="justify-content:space-between;align-items:center;">
-              <strong>Versuch ${item.attempt}/${st.max_attempts}</strong>
-              <span class="pill ${ok ? "pass" : "fail"}">${ok ? "PASS" : "FAIL"}</span>
-            </div>
-            <div class="status-line">Supervisor:</div>
-            <pre>${escapeHtml(item.sup_report || "")}</pre>
-            <div class="status-line">CLI-Prüfungen:</div>
-            <pre>${escapeHtml(item.check_output || "")}</pre>
-            <div class="status-line">Code-Diff:</div>
-            <pre>${escapeHtml(item.diff || "(keine Änderungen)")}</pre>
-          `;
-          histEl.appendChild(card);
-        });
-
-        if (st.running) {
-          setTimeout(pollAgentStatus, 1500);
+        if (st.running || fromUserAction) {
+          clearTimeout(builderPollTimer);
+          builderPollTimer = setTimeout(() => pollBuilderStatus(false), 1200);
         }
       } catch (_) {}
     }
 
+    async function verifyAppNow() {
+      const btn = document.getElementById("verifyBtn");
+      btn.disabled = true;
+      const badge = document.getElementById("verifyBadge");
+      badge.className = "warn-text";
+      badge.textContent = "Starte App auf Port 8001 zur Verifikation …";
+      try {
+        const res = await fetch("/api/agent/verify", { method: "POST" });
+        const data = await res.json();
+        if (data.ok && data.reachable) {
+          badge.className = "ok-text";
+          badge.textContent = `Verifiziert & aktiv auf ${data.url}`;
+          const link = document.getElementById("verifyLink");
+          link.href = data.url;
+          link.style.display = "inline";
+        } else {
+          badge.className = "err-text";
+          badge.textContent = "Verifikation fehlgeschlagen";
+        }
+        if (pendingAssistantEl) {
+          const box = pendingAssistantEl.querySelector(".attempts-box");
+          const pre = document.createElement("pre");
+          pre.textContent = data.logs || "";
+          box.appendChild(pre);
+        }
+      } finally {
+        btn.disabled = false;
+        pollBuilderStatus(false);
+      }
+    }
+
+    async function stopVerifyApp() {
+      await fetch("/api/agent/stop-verify", { method: "POST" });
+      pollBuilderStatus(false);
+    }
+
+    document.getElementById("builderInput").addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendBuilderPrompt();
+      }
+    });
+
+    // --- Tab 3: CLI-Konsole ---
     function setCli(cmd) {
       document.getElementById("cliCommand").value = cmd;
     }
@@ -606,12 +774,12 @@
         const data = await res.json();
         const out = document.getElementById("cliOutputArea");
         if (!res.ok) {
-          out.innerHTML = `<div class="attempt-card"><span class="err-text">${escapeHtml(data.detail || "Fehler")}</span></div>` + out.innerHTML;
+          out.innerHTML = `<div class="msg assistant"><span class="err-text">${escapeHtml(data.detail || "Fehler")}</span></div>` + out.innerHTML;
           return;
         }
         const combined = [data.stdout, data.stderr].filter(Boolean).join("\n--- STDERR ---\n") || "(keine Ausgabe)";
         const card = document.createElement("div");
-        card.className = "attempt-card";
+        card.className = "msg assistant";
         card.style.marginBottom = "12px";
         card.innerHTML = `
           <div class="row" style="justify-content:space-between;align-items:center;">

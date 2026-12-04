@@ -1,8 +1,8 @@
 """
 Prototyping Builder -> CLI/Smoke-Start-Loop (max. 3 Versuche, ohne Supervisor).
-Unterstützt sowohl vollständige Dateiblöcke (=== FILE: ... ===) als auch
-gezielte SEARCH/REPLACE-Patches (=== PATCH: ... ===), damit lange Dateien
-wie app.py nicht unvollständig abgeschnitten werden.
+Unterstützt SEARCH/REPLACE-Patches (=== PATCH: ... ===) und vollständige Dateien
+(=== FILE: ... ===), startet die aktualisierte App auf Port 8001 zum Smoke-Check
+und kann die Verifikations-Instanz auf Port 8001 kurz bereithalten.
 """
 import difflib
 import json
@@ -24,8 +24,8 @@ BASE = DEFAULT_WORKDIR.resolve()
 DATA_CONFIG = BASE / "data" / "config.json"
 REQ_FILE = BASE / "requirements.md"
 MAX_ATTEMPTS = 3
-MAX_CONTEXT_LINES = 120
-MAX_FILE_LIST = 15
+MAX_CONTEXT_LINES = 140
+MAX_FILE_LIST = 20
 SMOKE_PORT = 8001
 SMOKE_STARTUP_TIMEOUT_SEC = 10.0
 
@@ -67,8 +67,12 @@ def load_llm_settings() -> tuple[str, str, str]:
 
 def load_requirements() -> str:
     if REQ_FILE.exists():
-        return REQ_FILE.read_text(encoding="utf-8")[:500]
-    return "- Code muss syntaktisch gültig sein und ohne Startup-Fehler starten."
+        return REQ_FILE.read_text(encoding="utf-8")[:600]
+    return (
+        "- Code muss syntaktisch gültig sein und die App muss ohne Startup-Fehler starten.\n"
+        "- Bestehenden Code nicht löschen, außer es wird explizit verlangt.\n"
+    )
+
 
 def resolve_safe_project_file(rel_or_abs_path: str, allowed_root: Path = BASE) -> Path:
     """Stellt sicher, dass die Zieldatei innerhalb von allowed_root und nicht in Ignorier-Ordnern liegt."""
@@ -107,12 +111,19 @@ def _trim_lines(content: str, max_lines: int = MAX_CONTEXT_LINES) -> str:
     lines = content.splitlines()
     if len(lines) <= max_lines:
         return content
-    head_count = max(40, int(max_lines * 0.65))
+    head_count = max(35, int(max_lines * 0.6))
     tail_count = max(25, max_lines - head_count)
     head = "\n".join(lines[:head_count])
     tail = "\n".join(lines[-tail_count:])
     omitted = len(lines) - head_count - tail_count
     return f"{head}\n\n... ({omitted} Zeilen ausgelassen) ...\n\n{tail}"
+
+
+def _normalize_code(code: str) -> str:
+    cleaned = code.lstrip("\r\n")
+    if cleaned and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    return cleaned
 
 
 def _apply_search_replace_blocks(original: str, patch_body: str) -> str:
@@ -139,7 +150,6 @@ def _apply_search_replace_blocks(original: str, patch_body: str) -> str:
             updated = updated.replace(norm_search, replace_block.strip("\r\n"), 1)
             continue
 
-        # Fallback: Leerzeichen/Zeilenumbrüche flexibel matchen
         escaped = re.escape(norm_search.strip())
         flex_pattern = re.sub(r"(?:\\\s+|\s+)", r"\\s+", escaped)
         flex_match = re.search(flex_pattern, updated)
@@ -158,28 +168,19 @@ def _apply_search_replace_blocks(original: str, patch_body: str) -> str:
     return _normalize_code(updated)
 
 
-def _normalize_code(code: str) -> str:
-    cleaned = code.lstrip("\r\n")
-    if cleaned and not cleaned.endswith("\n"):
-        cleaned += "\n"
-    return cleaned
-
 def extract_file_updates(
     raw: str,
     allowed_root: Path = BASE,
     fallback_rel_path: str = "app.py",
 ) -> dict[str, str]:
     """
-    Liefert {rel_path: neuer_vollständiger_inhalt} sowohl für:
-    - === PATCH: pfad === (mit <<<<<<< SEARCH / ======= / >>>>>>> REPLACE)
-    - === FILE: pfad === (vollständiger Dateiinhalt)
+    Liefert {rel_path: neuer_vollständiger_inhalt} für PATCH- und FILE-Blöcke.
     """
     if not raw or not raw.strip():
         return {}
 
     updates: dict[str, str] = {}
 
-    # 1. PATCH-Blöcke verarbeiten
     patch_header_re = re.compile(
         r"^===\s*PATCH:\s*`?([^\r\n=`]+?)`?\s*===[ \t]*\r?$",
         flags=re.MULTILINE | re.IGNORECASE,
@@ -195,7 +196,6 @@ def extract_file_updates(
             current_text = target_p.read_text(encoding="utf-8") if target_p.exists() else ""
             updates[rel_path] = _apply_search_replace_blocks(current_text, body)
 
-    # 2. FILE-Blöcke verarbeiten (falls nicht schon durch PATCH abgedeckt)
     file_header_re = re.compile(
         r"^===\s*FILE:\s*`?([^\r\n=`]+?)`?\s*===[ \t]*\r?$",
         flags=re.MULTILINE | re.IGNORECASE,
@@ -225,13 +225,11 @@ def extract_file_updates(
     if updates:
         return updates
 
-    # 3. Fallback: Falls nur <<<<<<< SEARCH / ======= / >>>>>>> REPLACE ohne Header kam
     if "<<<<<<< SEARCH" in raw and ">>>>>>> REPLACE" in raw:
         target_p = resolve_safe_project_file(fallback_rel_path, allowed_root)
         current_text = target_p.read_text(encoding="utf-8") if target_p.exists() else ""
         return {fallback_rel_path.replace("\\", "/"): _apply_search_replace_blocks(current_text, raw)}
 
-    # 4. Fallback: Einzelner ```...```-Block als neue/vollständige Datei
     single_fence = re.search(
         r"```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)(?:```|\Z)",
         raw,
@@ -243,7 +241,7 @@ def extract_file_updates(
     return {}
 
 
-def _is_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
+def is_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
@@ -251,7 +249,7 @@ def _is_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-def _http_ok(url: str, timeout: float = 1.0) -> bool:
+def http_ok(url: str, timeout: float = 1.0) -> bool:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             return 200 <= resp.status < 500
@@ -261,28 +259,20 @@ def _http_ok(url: str, timeout: float = 1.0) -> bool:
         return False
 
 
-def run_app_smoke_test(
+def spawn_smoke_server(
     allowed_root: Path = BASE,
     port: int = SMOKE_PORT,
-    timeout_sec: float = SMOKE_STARTUP_TIMEOUT_SEC,
-) -> tuple[bool, str]:
-    """
-    Startet die App temporär auf `port` (z. B. 8001) und prüft, ob sie ohne Absturz startet.
-    Beendet den Test-Prozess danach zuverlässig.
-    """
-    app_file = allowed_root / "app.py"
-    if not app_file.is_file():
-        return False, f"[SMOKE-START] app.py nicht gefunden unter {app_file}"
-
+) -> subprocess.Popen:
+    """Startet die App im Hintergrund auf `port` und gibt den Popen-Prozess zurück."""
     bootstrap_code = (
         "import uvicorn; "
         "import app as app_mod; "
-        f"uvicorn.run(app_mod.app, host='127.0.0.1', port={int(port)}, log_level='warning')"
+        f"uvicorn.run(app_mod.app, host='127.0.0.1', port={int(port)}, log_level='info')"
     )
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
 
-    proc = subprocess.Popen(
+    return subprocess.Popen(
         [sys.executable, "-c", bootstrap_code],
         cwd=str(allowed_root),
         stdout=subprocess.PIPE,
@@ -293,6 +283,45 @@ def run_app_smoke_test(
         env=env,
     )
 
+
+def stop_smoke_server(proc: subprocess.Popen | None) -> str:
+    """Beendet den Smoke-Server sauber und sammelt ggf. Rest-Logs ein."""
+    if proc is None:
+        return ""
+    logs = ""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            out, err = proc.communicate(timeout=4)
+            logs = "\n".join(p.strip() for p in (out, err) if p and p.strip())
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate(timeout=3)
+            logs = "\n".join(p.strip() for p in (out, err) if p and p.strip())
+    else:
+        try:
+            out, err = proc.communicate(timeout=1)
+            logs = "\n".join(p.strip() for p in (out, err) if p and p.strip())
+        except Exception:
+            pass
+    return logs
+
+
+def run_app_smoke_test(
+    allowed_root: Path = BASE,
+    port: int = SMOKE_PORT,
+    timeout_sec: float = SMOKE_STARTUP_TIMEOUT_SEC,
+    keep_running: bool = False,
+) -> tuple[bool, str, subprocess.Popen | None]:
+    """
+    Startet die App temporär auf `port` (z. B. 8001) und prüft, ob sie ohne Absturz startet.
+    Wenn `keep_running=False`, wird der Prozess nach der Prüfung wieder beendet.
+    """
+    app_file = allowed_root / "app.py"
+    if not app_file.is_file():
+        return False, f"[SMOKE-START] app.py nicht gefunden unter {app_file}", None
+
+    proc = spawn_smoke_server(allowed_root=allowed_root, port=port)
     deadline = time.monotonic() + timeout_sec
     started_ok = False
     reason = ""
@@ -306,7 +335,7 @@ def run_app_smoke_test(
                 reason = f"Prozess vorzeitig beendet (exit={exit_code}).\n{combined}"
                 break
 
-            if _is_port_open("127.0.0.1", port) and _http_ok(f"http://127.0.0.1:{port}/api/config"):
+            if is_port_open("127.0.0.1", port) and http_ok(f"http://127.0.0.1:{port}/api/config"):
                 started_ok = True
                 reason = f"App erfolgreich auf http://127.0.0.1:{port} gestartet."
                 break
@@ -316,16 +345,14 @@ def run_app_smoke_test(
         if not started_ok and not reason:
             reason = f"Timeout ({timeout_sec}s): App hat auf Port {port} nicht rechtzeitig geantwortet."
     finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=3)
+        if not started_ok or not keep_running:
+            extra_logs = stop_smoke_server(proc)
+            if not started_ok and extra_logs and extra_logs not in reason:
+                reason = f"{reason}\n{extra_logs}".strip()
+            proc = None
 
     status_tag = "ok=True" if started_ok else "ok=False"
-    return started_ok, sanitize_output(f"[SMOKE-START port={port} | {status_tag}]\n{reason}")
+    return started_ok, sanitize_output(f"[SMOKE-START port={port} | {status_tag}]\n{reason}"), proc
 
 
 def run_cli_checks(
@@ -333,7 +360,8 @@ def run_cli_checks(
     allowed_root: Path = BASE,
     extra_commands: list[str | list[str]] | None = None,
     run_smoke_start: bool = True,
-) -> tuple[bool, str]:
+    keep_smoke_running: bool = False,
+) -> tuple[bool, str, subprocess.Popen | None]:
     """Prüft .py-Dateien per py_compile, optionale Zusatzbefehle und startet die App testweise."""
     commands: list[str | list[str]] = []
     for f in modified_files:
@@ -346,6 +374,7 @@ def run_cli_checks(
 
     sections: list[str] = []
     all_ok = True
+    live_proc: subprocess.Popen | None = None
 
     for cmd in commands:
         res = run_command(
@@ -368,15 +397,19 @@ def run_cli_checks(
             break
 
     if all_ok and run_smoke_start:
-        smoke_ok, smoke_log = run_app_smoke_test(allowed_root=allowed_root, port=SMOKE_PORT)
+        smoke_ok, smoke_log, live_proc = run_app_smoke_test(
+            allowed_root=allowed_root,
+            port=SMOKE_PORT,
+            keep_running=keep_smoke_running,
+        )
         sections.append(smoke_log)
         if not smoke_ok:
             all_ok = False
 
     if not sections:
-        return True, "[Keine Checks ausgeführt]"
+        return True, "[Keine Checks ausgeführt]", None
 
-    return all_ok, sanitize_output("\n\n".join(sections))
+    return all_ok, sanitize_output("\n\n".join(sections)), live_proc
 
 
 def call_builder(
@@ -389,21 +422,21 @@ def call_builder(
     feedback: str,
 ) -> str:
     ctx_parts: list[str] = []
-    for rel_path, content in list(file_contexts.items())[:3]:
+    for rel_path, content in list(file_contexts.items())[:2]:
         trimmed = _trim_lines(content, MAX_CONTEXT_LINES)
         ctx_parts.append(f"=== FILE: {rel_path} ===\n```\n{trimmed}\n```")
     ctx_text = "\n\n".join(ctx_parts) if ctx_parts else "(Keine Datei-Inhalte geladen)"
-    trimmed_feedback = sanitize_output(feedback)[:1800] if feedback else "Keines (erster Versuch)"
+    trimmed_feedback = sanitize_output(feedback)[:1200] if feedback else "Keines (erster Versuch)"
 
     resp = client.chat.completions.create(
         model=model,
-        max_tokens=4500,
+        max_tokens=2500,
         messages=[
             {
                 "role": "system",
                 "content": (
                     "Du bist ein präziser Coding-Builder im Prototyping-Modus. "
-                    "Ändere bestehende Dateien bevorzugt mit gezielten Patches (kein Rest der Datei weglassen!):\n"
+                    "Ändere bestehende Dateien mit gezielten Patches (kein Rest der Datei weglassen!):\n"
                     "=== PATCH: relativer/pfad.ext ===\n"
                     "<<<<<<< SEARCH\n"
                     "<exakte bestehende Zeilen>\n"
@@ -421,9 +454,9 @@ def call_builder(
                 "role": "user",
                 "content": (
                     f"## Anforderungen\n{requirements}\n\n"
-                    f"## Dateien im Verzeichnis\n{', '.join(project_files[:MAX_FILE_LIST])}\n\n"
+                    f"## Dateien\n{', '.join(project_files[:MAX_FILE_LIST])}\n\n"
                     f"## Aufgabe\n{task}\n\n"
-                    f"## Bisheriges Feedback\n{trimmed_feedback}\n\n"
+                    f"## Feedback\n{trimmed_feedback}\n\n"
                     f"## Aktuelle Datei-Auszüge\n{ctx_text}"
                 ),
             },
@@ -459,7 +492,7 @@ def run_loop(
     project_files = list_editable_files(root)
 
     initial_contexts: dict[str, str] = {}
-    for h in (hint_files or ["app.py"])[:3]:
+    for h in (hint_files or ["app.py"])[:2]:
         try:
             p = resolve_safe_project_file(h, root)
             if p.is_file():
@@ -519,11 +552,12 @@ def run_loop(
             )
 
         diff_text = "\n".join(diff_parts)
-        checks_ok, check_output = run_cli_checks(
+        checks_ok, check_output, _ = run_cli_checks(
             modified_paths,
             allowed_root=root,
             extra_commands=extra_commands,
             run_smoke_start=True,
+            keep_smoke_running=False,
         )
         print(check_output)
 
@@ -554,7 +588,7 @@ def run_loop(
 
 if __name__ == "__main__":
     run_loop(
-        task="Füge eine coole Log-Nachricht beim Start in app.py ein.",
+        task="Füge eine Start-Log-Nachricht in app.py ein.",
         target_dir=str(BASE),
         hint_files=["app.py"],
     )

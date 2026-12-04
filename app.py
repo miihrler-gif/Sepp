@@ -1,5 +1,5 @@
 """
-Lokaler RAG-Prototyp + kontrollierter CLI-Endpunkt + Multi-Datei Builder-Loop.
+Lokaler RAG-Prototyp + kontrollierter CLI-Endpunkt + Builder-Loop mit Port-8001-Verifikation.
 Start: python app.py (öffnet http://127.0.0.1:8000)
 """
 import difflib
@@ -8,8 +8,10 @@ import logging
 import os
 import pickle
 import re
+import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
@@ -30,14 +32,19 @@ from agent_loop import (  # noqa: E402
     IGNORED_DIRS,
     MAX_ATTEMPTS,
     REQ_FILE,
+    SMOKE_PORT,
     call_builder,
     call_supervisor,
     extract_file_updates,
+    http_ok,
+    is_port_open,
     list_editable_files,
     load_llm_settings,
     load_requirements,
     resolve_safe_project_file,
+    run_app_smoke_test,
     run_cli_checks,
+    stop_smoke_server,
 )
 from cli_runner import run_command  # noqa: E402
 
@@ -317,13 +324,14 @@ class CliRequest(BaseModel):
 
 
 class AgentRunRequest(BaseModel):
-    task: str = Field(..., min_length=3)
+    task: str = Field(..., min_length=2)
     target_dir: str = Field(default=str(BASE))
-    hint_files: list[str] = Field(default_factory=lambda: ["app.py", "cli_runner.py", "static/index.html"])
+    hint_files: list[str] = Field(default_factory=lambda: ["app.py"])
     extra_commands: list[str] = Field(default_factory=list)
+    keep_smoke_running: bool = Field(default=True)
 
 
-agent_state = {
+agent_state: dict = {
     "running": False,
     "task": "",
     "target_dir": str(BASE),
@@ -333,11 +341,68 @@ agent_state = {
     "passed": None,
     "history": [],
     "error": None,
+    "smoke_port": SMOKE_PORT,
+    "smoke_running": False,
+    "smoke_url": f"http://127.0.0.1:{SMOKE_PORT}",
+    "smoke_logs": "",
 }
 agent_lock = threading.Lock()
+_smoke_proc: subprocess.Popen | None = None
+_smoke_timer: threading.Timer | None = None
 
 
-def _run_agent_background(task: str, target_dir: str, hint_files: list[str], extra_commands: list[str]) -> None:
+def _schedule_smoke_autostop(seconds: float = 90.0) -> None:
+    global _smoke_timer
+    if _smoke_timer is not None:
+        _smoke_timer.cancel()
+
+    def _stop_later():
+        _stop_live_smoke_server(reason="Automatisch nach Verifikationsfenster gestoppt.")
+
+    _smoke_timer = threading.Timer(seconds, _stop_later)
+    _smoke_timer.daemon = True
+    _smoke_timer.start()
+
+
+def _stop_live_smoke_server(reason: str = "Gestoppt.") -> None:
+    global _smoke_proc, _smoke_timer
+    if _smoke_timer is not None:
+        _smoke_timer.cancel()
+        _smoke_timer = None
+    logs = stop_smoke_server(_smoke_proc)
+    _smoke_proc = None
+    with agent_lock:
+        agent_state["smoke_running"] = False
+        if logs:
+            agent_state["smoke_logs"] = f"{reason}\n{logs}".strip()
+        elif reason:
+            agent_state["smoke_logs"] = reason
+
+
+def _start_or_verify_smoke_server(root: Path, port: int = SMOKE_PORT) -> tuple[bool, str]:
+    global _smoke_proc
+    _stop_live_smoke_server(reason="")
+    ok, log_text, proc = run_app_smoke_test(
+        allowed_root=root,
+        port=port,
+        keep_running=True,
+    )
+    with agent_lock:
+        agent_state["smoke_logs"] = log_text
+        agent_state["smoke_running"] = bool(ok and proc is not None and proc.poll() is None)
+    if ok and proc is not None:
+        _smoke_proc = proc
+        _schedule_smoke_autostop(90.0)
+    return ok, log_text
+
+
+def _run_agent_background(
+    task: str,
+    target_dir: str,
+    hint_files: list[str],
+    extra_commands: list[str],
+    keep_smoke_running: bool,
+) -> None:
     try:
         root = Path(target_dir).resolve()
         if not root.is_relative_to(BASE):
@@ -353,11 +418,13 @@ def _run_agent_background(task: str, target_dir: str, hint_files: list[str], ext
         project_files = list_editable_files(root)
 
         initial_contexts: dict[str, str] = {}
-        for h in hint_files:
+        for h in hint_files[:2]:
             try:
                 p = resolve_safe_project_file(h, root)
                 if p.is_file():
-                    initial_contexts[str(p.relative_to(root)).replace("\\", "/")] = p.read_text(encoding="utf-8")
+                    initial_contexts[str(p.relative_to(root)).replace("\\", "/")] = p.read_text(
+                        encoding="utf-8"
+                    )
             except Exception:
                 continue
 
@@ -369,11 +436,16 @@ def _run_agent_background(task: str, target_dir: str, hint_files: list[str], ext
                 agent_state["attempt"] = attempt
                 agent_state["status"] = f"Versuch {attempt}/{MAX_ATTEMPTS}: Builder arbeitet …"
 
-            raw_out = call_builder(client, model, task, requirements, project_files, initial_contexts, feedback)
-            file_updates = extract_file_updates(raw_out, fallback_rel_path=fallback_file)
+            raw_out = call_builder(
+                client, model, task, requirements, project_files, initial_contexts, feedback
+            )
 
-            if not file_updates:
-                feedback = "Kein gültiger Codeblock erkannt. Nutze === FILE: pfad === mit ```...```."
+            try:
+                file_updates = extract_file_updates(
+                    raw_out, allowed_root=root, fallback_rel_path=fallback_file
+                )
+            except Exception as exc:
+                feedback = f"Patch konnte nicht angewendet werden: {exc}"
                 with agent_lock:
                     agent_state["history"].append(
                         {
@@ -381,8 +453,26 @@ def _run_agent_background(task: str, target_dir: str, hint_files: list[str], ext
                             "diff": "",
                             "checks_ok": False,
                             "check_output": feedback,
-                            "sup_ok": False,
-                            "sup_report": "VERDICT: FAIL - Keine Dateiblöcke erkannt.",
+                            "sup_ok": True,
+                            "sup_report": "VERDICT: PASS (Supervisor im Prototyping-Modus deaktiviert)",
+                        }
+                    )
+                continue
+
+            if not file_updates:
+                feedback = (
+                    "Kein gültiger PATCH- oder FILE-Block erkannt. "
+                    "Nutze === PATCH: pfad === mit <<<<<<< SEARCH / ======= / >>>>>>> REPLACE."
+                )
+                with agent_lock:
+                    agent_state["history"].append(
+                        {
+                            "attempt": attempt,
+                            "diff": "",
+                            "checks_ok": False,
+                            "check_output": feedback,
+                            "sup_ok": True,
+                            "sup_report": "VERDICT: PASS (Supervisor im Prototyping-Modus deaktiviert)",
                         }
                     )
                 continue
@@ -413,14 +503,21 @@ def _run_agent_background(task: str, target_dir: str, hint_files: list[str], ext
             diff_text = "\n".join(diff_parts)
 
             with agent_lock:
-                agent_state["status"] = f"Versuch {attempt}/{MAX_ATTEMPTS}: CLI-Checks laufen …"
+                agent_state["status"] = (
+                    f"Versuch {attempt}/{MAX_ATTEMPTS}: Syntax-Check & Smoke-Start auf Port {SMOKE_PORT} …"
+                )
 
-            checks_ok, check_output = run_cli_checks(modified_paths, allowed_root=root, extra_commands=extra_commands or None)
+            checks_ok, check_output, live_proc = run_cli_checks(
+                modified_paths,
+                allowed_root=root,
+                extra_commands=extra_commands or None,
+                run_smoke_start=True,
+                keep_smoke_running=keep_smoke_running,
+            )
 
-            with agent_lock:
-                agent_state["status"] = f"Versuch {attempt}/{MAX_ATTEMPTS}: Supervisor prüft …"
-
-            sup_ok, sup_report = call_supervisor(client, model, requirements, diff_text, check_output)
+            sup_ok, sup_report = call_supervisor(
+                client, model, requirements, diff_text, check_output
+            )
 
             entry = {
                 "attempt": attempt,
@@ -434,10 +531,22 @@ def _run_agent_background(task: str, target_dir: str, hint_files: list[str], ext
                 agent_state["history"].append(entry)
 
             if checks_ok and sup_ok:
+                global _smoke_proc
+                if keep_smoke_running and live_proc is not None and live_proc.poll() is None:
+                    _smoke_proc = live_proc
+                    _schedule_smoke_autostop(90.0)
+                    with agent_lock:
+                        agent_state["smoke_running"] = True
+                        agent_state["smoke_logs"] = check_output
                 with agent_lock:
                     agent_state["passed"] = True
-                    agent_state["status"] = f"Erfolg in Versuch {attempt}/{MAX_ATTEMPTS}"
+                    agent_state["status"] = (
+                        f"Erfolg in Versuch {attempt}/{MAX_ATTEMPTS} – App läuft auf Port {SMOKE_PORT} zur Verifikation"
+                    )
                 return
+
+            if live_proc is not None:
+                stop_smoke_server(live_proc)
 
             for p, old_c in snapshots.items():
                 if old_c is None:
@@ -446,7 +555,9 @@ def _run_agent_background(task: str, target_dir: str, hint_files: list[str], ext
                 else:
                     p.write_text(old_c, encoding="utf-8")
 
-            feedback = f"CLI-Checks OK: {checks_ok}\n{check_output}\n\nSupervisor:\n{sup_report}"
+            feedback = f"CLI/Smoke-Start OK: {checks_ok}\n{check_output}"
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(2)
 
         with agent_lock:
             agent_state["passed"] = False
@@ -519,8 +630,33 @@ def save_requirements(body: dict):
 
 @app.get("/api/agent/status")
 def get_agent_status():
+    global _smoke_proc
+    alive = _smoke_proc is not None and _smoke_proc.poll() is None
+    if not alive and _smoke_proc is not None:
+        _smoke_proc = None
     with agent_lock:
+        agent_state["smoke_running"] = bool(
+            alive and is_port_open("127.0.0.1", SMOKE_PORT)
+        )
         return dict(agent_state)
+
+
+@app.post("/api/agent/verify")
+def verify_smoke_app():
+    ok, log_text = _start_or_verify_smoke_server(BASE, SMOKE_PORT)
+    reachable = ok and http_ok(f"http://127.0.0.1:{SMOKE_PORT}/api/config")
+    return {
+        "ok": ok,
+        "reachable": reachable,
+        "url": f"http://127.0.0.1:{SMOKE_PORT}",
+        "logs": log_text,
+    }
+
+
+@app.post("/api/agent/stop-verify")
+def stop_verify_smoke_app():
+    _stop_live_smoke_server("Verifikations-Instanz auf Port 8001 beendet.")
+    return {"ok": True}
 
 
 @app.post("/api/agent/run")
@@ -539,11 +675,18 @@ def start_agent_run(req: AgentRunRequest):
                 "passed": None,
                 "history": [],
                 "error": None,
+                "smoke_logs": "",
             }
         )
     threading.Thread(
         target=_run_agent_background,
-        args=(req.task.strip(), req.target_dir.strip() or str(BASE), req.hint_files, req.extra_commands),
+        args=(
+            req.task.strip(),
+            req.target_dir.strip() or str(BASE),
+            req.hint_files,
+            req.extra_commands,
+            req.keep_smoke_running,
+        ),
         daemon=True,
     ).start()
     return {"ok": True}
@@ -612,16 +755,5 @@ def exec_cli(req: CliRequest):
 
 
 if __name__ == "__main__":
-    # Spring‑Boot‑ähnliche Start‑Log‑Ausgabe
-    log.info(
-        "====================================================================="
-    )
-    log.info(
-        "🚀  RAG‑Assistant gestartet – bereit unter http://127.0.0.1:8000"
-    )
-    log.info(
-        "====================================================================="
-    )
-    # Öffnet nach kurzer Verzögerung automatisch das UI im Browser
     threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:8000")).start()
     uvicorn.run(app, host="127.0.0.1", port=8000)
