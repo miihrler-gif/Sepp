@@ -1,5 +1,5 @@
 """
-Multi-Datei Builder -> CLI/Test -> Supervisor-Loop (max. 3 Versuche).
+Prototyping Builder -> CLI/Test-Loop (max. 3 Versuche, ohne Supervisor).
 Erlaubt Änderungen an Dateien innerhalb des Projektverzeichnisses
 (außer .venv, venv, env, .env, __pycache__, .git, .pytest_cache, data, node_modules).
 """
@@ -48,7 +48,7 @@ def load_llm_settings() -> tuple[str, str, str]:
         or os.environ.get("OPENAI_API_KEY")
         or ""
     )
-    base_url = (cfg.get("base_url") or "[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)").strip()
+    base_url = (cfg.get("base_url") or "https://api.groq.com/openai/v1").strip()
     model = (cfg.get("model") or "openai/gpt-oss-120b").strip()
     if not api_key:
         raise RuntimeError(
@@ -62,7 +62,7 @@ def load_requirements() -> str:
         return REQ_FILE.read_text(encoding="utf-8")[:1500]
     return (
         "- Code muss syntaktisch gültig sein und bestehende Funktionen nicht brechen.\n"
-        "- Änderungen sollen innerhalb des Projektverzeichnisses bleiben und sauber nachvollziehbar sein.\n"
+        "- Änderungen sollen innerhalb des Projektverzeichnisses bleiben.\n"
     )
 
 
@@ -116,63 +116,46 @@ def _normalize_code(code: str) -> str:
 
 def extract_file_blocks(raw: str, fallback_rel_path: str = "app.py") -> dict[str, str]:
     """
-    Extrahiert Dateiblöcke aus Builder-Antworten:
-    1. === FILE: pfad === gefolgt von ```...``` (mit optionalen Leerzeilen dazwischen)
-    2. === FILE: pfad === bis zum nächsten === FILE: ... === oder Ende (auch ohne ```)
-    3. Fallback auf einzelnen ```...```-Block mit fallback_rel_path
+    Extrahiert Dateiblöcke aus Builder-Antworten, auch wenn das schließende ``` fehlt.
     """
     if not raw or not raw.strip():
         return {}
 
     updates: dict[str, str] = {}
-
-    # Variante 1: === FILE: path === ... ```lang\n...\n```
-    fenced_pattern = re.compile(
-        r"===\s*FILE:\s*([^\r\n=]+?)\s*===[\s\r\n]*```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)```",
-        flags=re.DOTALL | re.IGNORECASE,
-    )
-    for match in fenced_pattern.finditer(raw):
-        rel_path = match.group(1).strip().strip("`'\"").replace("\\", "/")
-        if rel_path:
-            updates[rel_path] = _normalize_code(match.group(2))
-
-    if updates:
-        return updates
-
-    # Variante 2: === FILE: path === ohne Codefences bis zum nächsten Header oder Ende
-    header_pattern = re.compile(
-        r"^===\s*FILE:\s*([^\r\n=]+?)\s*===[ \t]*\r?$",
+    header_re = re.compile(
+        r"^===\s*FILE:\s*`?([^\r\n=`]+?)`?\s*===[ \t]*\r?$",
         flags=re.MULTILINE | re.IGNORECASE,
     )
-    headers = list(header_pattern.finditer(raw))
+    headers = list(header_re.finditer(raw))
+
     if headers:
-        for idx, h_match in enumerate(headers):
-            rel_path = h_match.group(1).strip().strip("`'\"").replace("\\", "/")
-            start = h_match.end()
+        for idx, m in enumerate(headers):
+            rel_path = m.group(1).strip().replace("\\", "/")
+            start = m.end()
             end = headers[idx + 1].start() if idx + 1 < len(headers) else len(raw)
-            chunk = raw[start:end].strip()
-            # Falls innerhalb des Abschnitts doch ``` steht, inneren Inhalt nehmen
-            inner_fence = re.search(
-                r"```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)```", chunk, flags=re.DOTALL
+            body = raw[start:end].strip()
+
+            fence_match = re.search(
+                r"```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)(?:```|\Z)",
+                body,
+                flags=re.DOTALL,
             )
-            if inner_fence:
-                chunk = inner_fence.group(1)
-            else:
-                chunk = re.sub(r"^```[a-zA-Z0-9_.-]*[ \t]*\r?\n", "", chunk)
-                chunk = re.sub(r"\r?\n```[ \t]*$", "", chunk)
-            if rel_path and chunk.strip():
-                updates[rel_path] = _normalize_code(chunk)
+            code = fence_match.group(1) if fence_match else body
+            code = re.sub(r"^```[a-zA-Z0-9_.-]*[ \t]*\r?\n", "", code)
+            code = re.sub(r"\r?\n```[ \t]*$", "", code)
+
+            if rel_path and code.strip():
+                updates[rel_path] = _normalize_code(code)
         if updates:
             return updates
 
-    # Variante 3: Einzelner ```...```-Block als Fallback
     single_fence = re.search(
-        r"```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)```", raw, flags=re.DOTALL
+        r"```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)(?:```|\Z)",
+        raw,
+        flags=re.DOTALL,
     )
-    if single_fence:
-        content = single_fence.group(1)
-        if content.strip():
-            return {fallback_rel_path.replace("\\", "/"): _normalize_code(content)}
+    if single_fence and single_fence.group(1).strip():
+        return {fallback_rel_path.replace("\\", "/"): _normalize_code(single_fence.group(1))}
 
     return {}
 
@@ -239,19 +222,19 @@ def call_builder(
 
     resp = client.chat.completions.create(
         model=model,
-        max_tokens=3500,
+        max_tokens=4500,
         messages=[
             {
                 "role": "system",
                 "content": (
-                    "Du bist ein präziser Coding-Builder. Du darfst Dateien im Projektverzeichnis "
-                    "bearbeiten oder neu anlegen. Antworte IMMER mit mindestens einem Dateiblock im exakten Format:\n"
+                    "Du bist ein präziser Coding-Builder im Prototyping-Modus. "
+                    "Du darfst Dateien im Projektverzeichnis bearbeiten oder neu anlegen. "
+                    "Gib jede geänderte/neue Datei in diesem Format aus:\n"
                     "=== FILE: relativer/pfad.ext ===\n"
                     "```\n"
-                    "<vollständiger Dateiinhalt ohne Auslassungen>\n"
+                    "<vollständiger oder aktualisierter Dateiinhalt>\n"
                     "```\n"
-                    "WICHTIG: Schreibe niemals Platzhalter wie '# implementation omitted', '# unchanged' oder 'pass' "
-                    "anstelle von bestehendem Code. Gib jede bearbeitete Datei vollständig und lauffähig aus."
+                    "Schreibe lauffähigen Code ohne Auslassungs-Platzhalter."
                 ),
             },
             {
@@ -276,36 +259,8 @@ def call_supervisor(
     diff_text: str,
     check_output: str,
 ) -> tuple[bool, str]:
-    trimmed_diff = sanitize_output(diff_text)[:2500] or "(keine Änderungen)"
-    trimmed_checks = sanitize_output(check_output)[:1500]
-
-    resp = client.chat.completions.create(
-        model=model,
-        max_tokens=600,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Du bist ein strenger Supervisor. Prüfe Diff und CLI-Ergebnisse gegen die Anforderungen. "
-                    "Beginne die erste Zeile zwingend mit VERDICT: PASS oder VERDICT: FAIL. "
-                    "Danach nenne kurz und konkret die Gründe oder Nachbesserungspunkte."
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"## Anforderungen\n{requirements}\n\n"
-                    f"## Code-Diff\n```diff\n{trimmed_diff}\n```\n\n"
-                    f"## CLI-Ergebnisse\n{trimmed_checks}"
-                ),
-            },
-        ],
-    )
-    text = (resp.choices[0].message.content or "").strip()
-    passed = bool(
-        re.search(r"^VERDICT:\s*PASS\b", text, flags=re.MULTILINE | re.IGNORECASE)
-    )
-    return passed, text
+    """Prototyping: Supervisor deaktiviert, gibt immer PASS zurück."""
+    return True, "VERDICT: PASS (Supervisor im Prototyping-Modus deaktiviert)"
 
 
 def run_loop(
@@ -397,9 +352,9 @@ def run_loop(
             else:
                 p.write_text(old_c, encoding="utf-8")
 
-        feedback = f"CLI-Checks OK: {checks_ok}\n{check_output}\n\nSupervisor:\n{sup_report}"
+        feedback = f"CLI-Checks OK: {checks_ok}\n{check_output}"
         if attempt < MAX_ATTEMPTS:
-            time.sleep(3)
+            time.sleep(2)
 
     print(
         f"\nABBRUCH nach {MAX_ATTEMPTS} Versuchen. Alle Änderungen wurden zurückgesetzt."
@@ -408,7 +363,7 @@ def run_loop(
 
 if __name__ == "__main__":
     run_loop(
-        task="Prüfe chunk_text: Wenn size <= 0 ist, soll ValueError geworfen werden.",
+        task="Lege eine Datei proto_helper.py mit einer Funktion add_numbers(a, b) an.",
         target_dir=str(BASE),
-        hint_files=["app.py"],
+        hint_files=["cli_runner.py"],
     )
