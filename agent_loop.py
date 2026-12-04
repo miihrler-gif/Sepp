@@ -585,6 +585,71 @@ def run_loop(
         f"\nABBRUCH nach {MAX_ATTEMPTS} Versuchen. Alle Änderungen wurden zurückgesetzt."
     )
 
+def get_git_status(allowed_root: Path = BASE) -> tuple[bool, str]:
+        root = allowed_root.resolve()
+        res = run_command(
+            ["git", "status", "--short"],
+            workdir=root,
+            timeout_sec=20,
+            allowed_executables=ALLOWED_EXECUTABLES,
+        )
+        out = "\n".join(p.strip() for p in (res.stdout, res.stderr) if p and p.strip())
+        return res.ok, sanitize_output(out or "(keine uncommitteten Änderungen)")
+
+
+def run_git_commit(message: str, allowed_root: Path = BASE) -> tuple[bool, str]:
+    """Staged alle Änderungen und erstellt einen Git-Commit."""
+    root = allowed_root.resolve()
+    clean_msg = (message or "").strip() or "Agent-Iteration committet"
+
+    add_res = run_command(
+        ["git", "add", "-A"],
+        workdir=root,
+        timeout_sec=20,
+        allowed_executables=ALLOWED_EXECUTABLES,
+    )
+    if not add_res.ok:
+        err = "\n".join(p.strip() for p in (add_res.stdout, add_res.stderr) if p and p.strip())
+        return False, sanitize_output(f"git add fehlgeschlagen:\n{err}")
+
+    commit_res = run_command(
+        ["git", "commit", "-m", clean_msg],
+        workdir=root,
+        timeout_sec=20,
+        allowed_executables=ALLOWED_EXECUTABLES,
+    )
+    out = "\n".join(p.strip() for p in (commit_res.stdout, commit_res.stderr) if p and p.strip())
+    return commit_res.ok, sanitize_output(out or ("Commit erstellt." if commit_res.ok else "Commit fehlgeschlagen."))
+
+
+def run_git_rollback(allowed_root: Path = BASE) -> tuple[bool, str]:
+    """Setzt alle getrackten und ungetrackten Änderungen auf den letzten Commit (HEAD) zurück."""
+    root = allowed_root.resolve()
+
+    reset_res = run_command(
+        ["git", "reset", "--hard", "HEAD"],
+        workdir=root,
+        timeout_sec=20,
+        allowed_executables=ALLOWED_EXECUTABLES,
+    )
+    if not reset_res.ok:
+        err = "\n".join(p.strip() for p in (reset_res.stdout, reset_res.stderr) if p and p.strip())
+        return False, sanitize_output(f"git reset --hard HEAD fehlgeschlagen:\n{err}")
+
+    clean_res = run_command(
+        ["git", "clean", "-fd", "-e", "data/", "-e", ".venv/"],
+        workdir=root,
+        timeout_sec=20,
+        allowed_executables=ALLOWED_EXECUTABLES,
+    )
+    parts = [
+        p.strip()
+        for p in (reset_res.stdout, reset_res.stderr, clean_res.stdout, clean_res.stderr)
+        if p and p.strip()
+    ]
+    ok = reset_res.ok and clean_res.ok
+    return ok, sanitize_output("\n".join(parts) or "Rollback auf HEAD abgeschlossen.")
+
 
 if __name__ == "__main__":
     run_loop(

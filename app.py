@@ -45,6 +45,9 @@ from agent_loop import (  # noqa: E402
     run_app_smoke_test,
     run_cli_checks,
     stop_smoke_server,
+    get_git_status,
+    run_git_commit,
+    run_git_rollback,
 )
 from cli_runner import run_command  # noqa: E402
 
@@ -752,6 +755,44 @@ def exec_cli(req: CliRequest):
         raise HTTPException(status_code=400, detail=str(exc))
 
     return result.to_dict()
+
+class GitCommitRequest(BaseModel):
+    message: str = Field(default="", description="Commit-Nachricht für die Iteration")
+
+
+@app.get("/api/agent/git-status")
+def api_agent_git_status():
+    ok, output = get_git_status(BASE)
+    return {"ok": ok, "status": output}
+
+
+@app.post("/api/agent/git-commit")
+def api_agent_git_commit(req: GitCommitRequest):
+    with agent_lock:
+        if agent_state["running"]:
+            raise HTTPException(409, "Builder-Loop läuft gerade – bitte warten.")
+        default_msg = f"feat(agent): {agent_state.get('task') or 'Iteration'}"
+    msg = (req.message or "").strip() or default_msg
+    ok, output = run_git_commit(msg, BASE)
+    with agent_lock:
+        agent_state["git_last_action"] = output
+    if not ok:
+        raise HTTPException(400, output)
+    return {"ok": True, "message": msg, "output": output}
+
+
+@app.post("/api/agent/git-rollback")
+def api_agent_git_rollback():
+    with agent_lock:
+        if agent_state["running"]:
+            raise HTTPException(409, "Builder-Loop läuft gerade – bitte warten.")
+    _stop_live_smoke_server("Smoke-Server vor Git-Rollback gestoppt.")
+    ok, output = run_git_rollback(BASE)
+    with agent_lock:
+        agent_state["git_last_action"] = output
+    if not ok:
+        raise HTTPException(400, output)
+    return {"ok": True, "output": output}
 
 
 if __name__ == "__main__":
