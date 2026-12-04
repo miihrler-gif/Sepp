@@ -1,10 +1,8 @@
 """
-Lokaler RAG-Prototyp + kontrollierter CLI-Endpunkt:
-Verzeichnis indexieren -> relevante Ausschnitte suchen -> LLM fragen / CLI ausführen.
-
-Start:  python app.py   (öffnet http://127.0.0.1:8000)
-Benötigt: pip install fastapi uvicorn numpy sentence-transformers openai pydantic
+Lokaler RAG-Prototyp + kontrollierter CLI-Endpunkt + Multi-Datei Builder-Loop.
+Start: python app.py (öffnet http://127.0.0.1:8000)
 """
+import difflib
 import json
 import logging
 import os
@@ -28,6 +26,19 @@ BASE = Path(__file__).resolve().parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
+from agent_loop import (  # noqa: E402
+    IGNORED_DIRS,
+    MAX_ATTEMPTS,
+    REQ_FILE,
+    call_builder,
+    call_supervisor,
+    extract_file_blocks,
+    list_editable_files,
+    load_llm_settings,
+    load_requirements,
+    resolve_safe_project_file,
+    run_cli_checks,
+)
 from cli_runner import run_command  # noqa: E402
 
 DATA = BASE / "data"
@@ -38,9 +49,9 @@ INDEX_FILE = DATA / "index.pkl"
 ALLOWED_CLI_EXECUTABLES = {"python", "python.exe", "pytest", "git"}
 
 DEFAULT_CONFIG = {
-    "directory": "",
+    "directory": str(BASE),
     "base_url": "https://api.groq.com/openai/v1",
-    "api_key": "",  # Besser per Umgebungsvariable GROQ_API_KEY, OPENAI_API_KEY oder im UI setzen
+    "api_key": "",
     "model": "openai/gpt-oss-120b",
     "embedding_model": "intfloat/multilingual-e5-small",
     "chunk_size": 900,
@@ -62,7 +73,6 @@ TEXT_EXT = {
 SUPPORTED_EXT = TEXT_EXT | {".pdf", ".docx", ".pptx", ".html", ".htm"}
 
 
-# --------------------------------------------------------------------------- Konfiguration
 def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_FILE.exists():
@@ -89,7 +99,6 @@ def resolve_api_key(cfg: dict) -> str:
     )
 
 
-# --------------------------------------------------------------------------- Text extrahieren
 def read_text(path: Path) -> str:
     raw = path.read_bytes()
     for enc in ("utf-8-sig", "cp1252"):
@@ -144,7 +153,6 @@ def extract_text(path: Path) -> str:
     return ""
 
 
-# --------------------------------------------------------------------------- Chunking
 def chunk_text(text: str, size: int, overlap: int) -> list[str]:
     if size <= 0:
         raise ValueError("chunk_size muss größer als 0 sein.")
@@ -178,13 +186,11 @@ def chunk_text(text: str, size: int, overlap: int) -> list[str]:
     return chunks
 
 
-# --------------------------------------------------------------------------- Embeddings
 _model = None
 _model_name = None
 
 
 def embed(texts: list[str], kind: str, model_name: str) -> np.ndarray:
-    """kind: 'passage' (Dokumente) oder 'query' (Frage). E5-Modelle brauchen diese Präfixe."""
     global _model, _model_name
     if _model is None or _model_name != model_name:
         from sentence_transformers import SentenceTransformer
@@ -197,7 +203,6 @@ def embed(texts: list[str], kind: str, model_name: str) -> np.ndarray:
     return np.asarray(vecs, dtype=np.float32)
 
 
-# --------------------------------------------------------------------------- Index
 class Index:
     def __init__(self):
         self.signature = ""
@@ -237,16 +242,10 @@ def run_index(cfg: dict, rebuild: bool):
         if not root.is_dir():
             raise ValueError(f"Verzeichnis nicht gefunden: {cfg['directory']}")
 
-        ignored_dirs = {
-            ".venv", "venv", "env", ".env",
-            "__pycache__", ".git", ".pytest_cache", ".mypy_cache",
-            "node_modules", "dist", "build", "data",
-        }
-
         found = {}
         for p in root.rglob("*"):
             rel_parts = p.relative_to(root).parts
-            if any(part.lower() in ignored_dirs for part in rel_parts):
+            if any(part.lower() in IGNORED_DIRS for part in rel_parts):
                 continue
             if p.is_file() and p.suffix.lower() in SUPPORTED_EXT and not p.name.startswith("~$"):
                 s = p.stat()
@@ -308,7 +307,6 @@ def search(question: str, cfg: dict) -> list[dict]:
     return hits
 
 
-# --------------------------------------------------------------------------- API
 app = FastAPI()
 
 
@@ -316,6 +314,151 @@ class CliRequest(BaseModel):
     command: str | list[str] = Field(..., description="Kommandozeilen-Befehl als String oder Argumentliste")
     workdir: str | None = Field(default=None, description="Relativer Pfad innerhalb des Projektverzeichnisses")
     timeout_sec: int = Field(default=30, ge=1, le=300)
+
+
+class AgentRunRequest(BaseModel):
+    task: str = Field(..., min_length=3)
+    target_dir: str = Field(default=str(BASE))
+    hint_files: list[str] = Field(default_factory=lambda: ["app.py", "cli_runner.py", "static/index.html"])
+    extra_commands: list[str] = Field(default_factory=list)
+
+
+agent_state = {
+    "running": False,
+    "task": "",
+    "target_dir": str(BASE),
+    "attempt": 0,
+    "max_attempts": MAX_ATTEMPTS,
+    "status": "Bereit",
+    "passed": None,
+    "history": [],
+    "error": None,
+}
+agent_lock = threading.Lock()
+
+
+def _run_agent_background(task: str, target_dir: str, hint_files: list[str], extra_commands: list[str]) -> None:
+    try:
+        root = Path(target_dir).resolve()
+        if not root.is_relative_to(BASE):
+            raise ValueError(f"Verzeichnis außerhalb von {BASE} ist nicht erlaubt.")
+        if not root.is_dir():
+            raise FileNotFoundError(f"Verzeichnis nicht gefunden: {root}")
+
+        api_key, base_url, model = load_llm_settings()
+        from openai import OpenAI
+
+        client = OpenAI(api_key=api_key, base_url=base_url)
+        requirements = load_requirements()
+        project_files = list_editable_files(root)
+
+        initial_contexts: dict[str, str] = {}
+        for h in hint_files:
+            try:
+                p = resolve_safe_project_file(h, root)
+                if p.is_file():
+                    initial_contexts[str(p.relative_to(root)).replace("\\", "/")] = p.read_text(encoding="utf-8")
+            except Exception:
+                continue
+
+        feedback = ""
+        fallback_file = hint_files[0] if hint_files else "app.py"
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            with agent_lock:
+                agent_state["attempt"] = attempt
+                agent_state["status"] = f"Versuch {attempt}/{MAX_ATTEMPTS}: Builder arbeitet …"
+
+            raw_out = call_builder(client, model, task, requirements, project_files, initial_contexts, feedback)
+            file_updates = extract_file_blocks(raw_out, fallback_rel_path=fallback_file)
+
+            if not file_updates:
+                feedback = "Kein gültiger Codeblock erkannt. Nutze === FILE: pfad === mit ```...```."
+                with agent_lock:
+                    agent_state["history"].append(
+                        {
+                            "attempt": attempt,
+                            "diff": "",
+                            "checks_ok": False,
+                            "check_output": feedback,
+                            "sup_ok": False,
+                            "sup_report": "VERDICT: FAIL - Keine Dateiblöcke erkannt.",
+                        }
+                    )
+                continue
+
+            snapshots: dict[Path, str | None] = {}
+            diff_parts: list[str] = []
+            modified_paths: list[Path] = []
+
+            for rel_path, new_content in file_updates.items():
+                target_p = resolve_safe_project_file(rel_path, root)
+                old_content = target_p.read_text(encoding="utf-8") if target_p.exists() else None
+                snapshots[target_p] = old_content
+                target_p.parent.mkdir(parents=True, exist_ok=True)
+                target_p.write_text(new_content, encoding="utf-8")
+                modified_paths.append(target_p)
+
+                diff_parts.append(
+                    "".join(
+                        difflib.unified_diff(
+                            (old_content or "").splitlines(keepends=True),
+                            new_content.splitlines(keepends=True),
+                            fromfile=f"a/{rel_path}",
+                            tofile=f"b/{rel_path}",
+                        )
+                    )
+                )
+
+            diff_text = "\n".join(diff_parts)
+
+            with agent_lock:
+                agent_state["status"] = f"Versuch {attempt}/{MAX_ATTEMPTS}: CLI-Checks laufen …"
+
+            checks_ok, check_output = run_cli_checks(modified_paths, allowed_root=root, extra_commands=extra_commands or None)
+
+            with agent_lock:
+                agent_state["status"] = f"Versuch {attempt}/{MAX_ATTEMPTS}: Supervisor prüft …"
+
+            sup_ok, sup_report = call_supervisor(client, model, requirements, diff_text, check_output)
+
+            entry = {
+                "attempt": attempt,
+                "diff": diff_text,
+                "checks_ok": checks_ok,
+                "check_output": check_output,
+                "sup_ok": sup_ok,
+                "sup_report": sup_report,
+            }
+            with agent_lock:
+                agent_state["history"].append(entry)
+
+            if checks_ok and sup_ok:
+                with agent_lock:
+                    agent_state["passed"] = True
+                    agent_state["status"] = f"Erfolg in Versuch {attempt}/{MAX_ATTEMPTS}"
+                return
+
+            for p, old_c in snapshots.items():
+                if old_c is None:
+                    if p.exists():
+                        p.unlink()
+                else:
+                    p.write_text(old_c, encoding="utf-8")
+
+            feedback = f"CLI-Checks OK: {checks_ok}\n{check_output}\n\nSupervisor:\n{sup_report}"
+
+        with agent_lock:
+            agent_state["passed"] = False
+            agent_state["status"] = f"Abbruch nach {MAX_ATTEMPTS} Versuchen (Rollback durchgeführt)"
+    except Exception as exc:
+        with agent_lock:
+            agent_state["error"] = str(exc)
+            agent_state["passed"] = False
+            agent_state["status"] = "Fehler"
+    finally:
+        with agent_lock:
+            agent_state["running"] = False
 
 
 @app.get("/")
@@ -360,30 +503,67 @@ def status():
     return {**index.status, "files": len(index.files), "chunks": len(index.chunks)}
 
 
+@app.get("/api/requirements")
+def get_requirements():
+    return {"content": load_requirements()}
+
+
+@app.post("/api/requirements")
+def save_requirements(body: dict):
+    content = body.get("content")
+    if not isinstance(content, str):
+        raise HTTPException(400, "Ungültiger Inhalt.")
+    REQ_FILE.write_text(content, encoding="utf-8")
+    return {"ok": True}
+
+
+@app.get("/api/agent/status")
+def get_agent_status():
+    with agent_lock:
+        return dict(agent_state)
+
+
+@app.post("/api/agent/run")
+def start_agent_run(req: AgentRunRequest):
+    with agent_lock:
+        if agent_state["running"]:
+            raise HTTPException(409, "Builder-Loop läuft bereits.")
+        agent_state.update(
+            {
+                "running": True,
+                "task": req.task.strip(),
+                "target_dir": req.target_dir.strip() or str(BASE),
+                "attempt": 0,
+                "max_attempts": MAX_ATTEMPTS,
+                "status": "Starte …",
+                "passed": None,
+                "history": [],
+                "error": None,
+            }
+        )
+    threading.Thread(
+        target=_run_agent_background,
+        args=(req.task.strip(), req.target_dir.strip() or str(BASE), req.hint_files, req.extra_commands),
+        daemon=True,
+    ).start()
+    return {"ok": True}
+
+
 @app.post("/api/chat")
 def chat(body: dict):
-    log.info("Eingehender Chat-Request mit Keys: %s | History-Einträge: %d", list(body.keys()), len(body.get("history") or []))
     question = (body.get("question") or "").strip()
     if not question:
-        log.warning("400: Leere Frage erhalten.")
         raise HTTPException(400, "Bitte eine Frage eingeben.")
 
     cfg = load_config()
     api_key = resolve_api_key(cfg)
-    masked_key = f"{api_key[:6]}...{api_key[-4:]}" if len(api_key) > 10 else ("gesetzt" if api_key else "FEHLT")
-    log.info("Konfiguration geladen: model=%s | base_url=%s | api_key=%s", cfg.get("model"), cfg.get("base_url"), masked_key)
-
     if not api_key:
-        log.warning("400: Kein API-Schlüssel gesetzt.")
         raise HTTPException(400, "Kein API-Schlüssel gesetzt (Einstellungen, OPENAI_API_KEY oder GROQ_API_KEY).")
 
     if not index.chunks:
-        log.warning("400: Index ist leer (0 Chunks).")
         raise HTTPException(400, "Der Index ist leer. Bitte zuerst ein Verzeichnis indexieren.")
 
     hits = search(question, cfg)
-    log.info("Suche abgeschlossen: %d Treffer (Top-Score: %s)", len(hits), hits[0]["score"] if hits else "n/a")
-
     context = "\n\n".join(
         f'<dokument quelle="{h["file"]}" abschnitt="{h["n"]}">\n{h["text"]}\n</dokument>' for h in hits
     )
@@ -403,22 +583,17 @@ def chat(body: dict):
     try:
         base_url = (cfg.get("base_url") or "").strip() or None
         client = OpenAI(api_key=api_key, base_url=base_url)
-        log.info("Sende Anfrage an LLM (model=%s, base_url=%s, messages=%d)...", cfg["model"], base_url or "default", len(messages))
         resp = client.chat.completions.create(
             model=cfg["model"],
             max_tokens=cfg["max_tokens"],
             messages=messages,
         )
     except APIError as e:
-        log.error("502: LLM-API-Fehler: %s", e)
         raise HTTPException(502, f"LLM-API-Fehler: {e}")
     except Exception as e:
-        log.exception("Unerwarteter Fehler beim LLM-Aufruf: %s", e)
         raise HTTPException(500, f"Interner Fehler: {e}")
 
-    answer = resp.choices[0].message.content or ""
-    log.info("Antwort erhalten (%d Zeichen).", len(answer))
-    return {"answer": answer, "sources": hits}
+    return {"answer": resp.choices[0].message.content or "", "sources": hits}
 
 
 @app.post("/api/cli")

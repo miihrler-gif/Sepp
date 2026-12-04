@@ -16,7 +16,6 @@
       --accent-hover: #3b78eb;
       --ok: #22c55e;
       --err: #ef4444;
-      --warn: #f59e0b;
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
     }
@@ -31,8 +30,6 @@
       grid-template-columns: 320px 1fr;
       overflow: hidden;
     }
-
-    /* Sidebar */
     aside {
       background: var(--panel);
       border-right: 1px solid var(--border);
@@ -80,7 +77,7 @@
       flex-direction: column;
       gap: 4px;
     }
-    input, textarea, select {
+    input, textarea {
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
@@ -89,6 +86,10 @@
       font-size: 13px;
       font-family: inherit;
       width: 100%;
+    }
+    input[readonly] {
+      color: var(--muted);
+      background: #121620;
     }
     input:focus, textarea:focus {
       outline: none;
@@ -123,8 +124,6 @@
     }
     .ok-text { color: var(--ok); }
     .err-text { color: var(--err); }
-
-    /* Main Workspace */
     main {
       display: flex;
       flex-direction: column;
@@ -140,10 +139,7 @@
       justify-content: space-between;
       gap: 12px;
     }
-    .tabs {
-      display: flex;
-      gap: 6px;
-    }
+    .tabs { display: flex; gap: 6px; }
     .tab {
       background: transparent;
       border: 1px solid transparent;
@@ -157,17 +153,8 @@
       border-color: var(--border);
       color: var(--text);
     }
-    .view {
-      display: none;
-      flex: 1;
-      overflow: hidden;
-    }
-    .view.active {
-      display: flex;
-      flex-direction: column;
-    }
-
-    /* Chat View */
+    .view { display: none; flex: 1; overflow: hidden; }
+    .view.active { display: flex; flex-direction: column; }
     .messages {
       flex: 1;
       overflow-y: auto;
@@ -218,12 +205,7 @@
       display: flex;
       gap: 10px;
     }
-    .composer textarea {
-      resize: none;
-      height: 48px;
-    }
-
-    /* Builder Loop & CLI Views */
+    .composer textarea { resize: none; height: 48px; }
     .scroll-area {
       flex: 1;
       overflow-y: auto;
@@ -262,11 +244,7 @@
     }
     .pill.pass { background: rgba(34, 197, 94, 0.15); color: var(--ok); }
     .pill.fail { background: rgba(239, 68, 68, 0.15); color: var(--err); }
-    .quick-cmds {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
+    .quick-cmds { display: flex; flex-wrap: wrap; gap: 6px; }
   </style>
 </head>
 <body>
@@ -290,8 +268,8 @@
 
     <div class="card">
       <h2>RAG-Wissensbasis</h2>
-      <label>Projekt-/Dokument-Ordner
-        <input id="cfgDir" placeholder="C:\dev\coding-agent" />
+      <label>Verzeichnis (fest im FE)
+        <input id="cfgDir" readonly />
       </label>
       <div class="row">
         <button onclick="startIndex(false)" style="flex:1">Indexieren</button>
@@ -318,50 +296,49 @@
       <div id="globalInfo" class="status-line">Backend verbunden</div>
     </header>
 
-    <!-- TAB 1: RAG CHAT -->
     <section id="view-chat" class="view active">
       <div id="chatMessages" class="messages">
-        <div class="msg assistant">Hallo! Indexiere links dein Projekt- oder Dokumentverzeichnis und stelle Fragen dazu – oder wechsle oben in den Builder-Loop bzw. die CLI-Konsole.</div>
+        <div class="msg assistant">Bereit. Das Projektverzeichnis ist fest eingestellt – du kannst indexieren, Fragen stellen, den Multi-Datei-Builder starten oder CLI-Befehle ausführen.</div>
       </div>
       <div class="composer">
-        <textarea id="chatInput" placeholder="Frage an deine Dokumente / deinen Code stellen … (Enter = Senden, Shift+Enter = Umbruch)"></textarea>
+        <textarea id="chatInput" placeholder="Frage stellen … (Enter = Senden, Shift+Enter = Umbruch)"></textarea>
         <button id="sendBtn" onclick="sendChat()">Senden</button>
       </div>
     </section>
 
-    <!-- TAB 2: BUILDER -> CLI -> SUPERVISOR LOOP -->
     <section id="view-agent" class="view">
       <div class="scroll-area">
         <div class="card">
-          <h2>Neuer Builder- & Supervisor-Durchlauf (max. 3 Versuche)</h2>
+          <h2>Multi-Datei Builder- & Supervisor-Loop (max. 3 Versuche)</h2>
           <div class="row">
-            <label style="flex:1">Zieldatei (relativ zu C:\dev\coding-agent)
-              <input id="agentTarget" value="app.py" />
+            <label style="flex:1">Arbeitsverzeichnis (fest im FE)
+              <input id="agentDir" readonly />
             </label>
-            <label style="flex:2">Optionale Prüf-Befehle (einer pro Zeile)
+            <label style="flex:1">Start-Dateien als Kontext (optional, Komma-getrennt)
+              <input id="agentHints" value="app.py, cli_runner.py, agent_loop.py, static/index.html" />
+            </label>
+            <label style="flex:1">Zusätzliche Prüf-Befehle (optional, Komma-getrennt)
               <input id="agentCmds" placeholder="z. B. python -m pytest -q" />
             </label>
           </div>
-          <label>Aufgabe für den Builder
-            <textarea id="agentTask" rows="3" placeholder="Beschreibe präzise, was geändert oder ergänzt werden soll …"></textarea>
+          <label>Aufgabe (Agent darf alle Dateien in diesem Verzeichnis ändern)
+            <textarea id="agentTask" rows="3" placeholder="Beschreibe die Änderung über alle betroffenen Dateien hinweg …"></textarea>
           </label>
           <div class="row" style="align-items:center;">
             <button id="agentRunBtn" onclick="runAgentLoop()">Loop starten</button>
             <span id="agentStatusText" class="status-line">Bereit</span>
           </div>
         </div>
-
         <div id="agentHistory"></div>
       </div>
     </section>
 
-    <!-- TAB 3: CLI KONSOLE -->
     <section id="view-cli" class="view">
       <div class="scroll-area">
         <div class="card">
           <h2>Kontrollierte Kommandozeile (POST /api/cli)</h2>
           <div class="quick-cmds">
-            <button class="secondary" onclick="setCli('python -m py_compile app.py')">py_compile app.py</button>
+            <button class="secondary" onclick="setCli('python -m py_compile app.py cli_runner.py agent_loop.py')">py_compile</button>
             <button class="secondary" onclick="setCli('python -m pytest -q')">pytest -q</button>
             <button class="secondary" onclick="setCli('git status')">git status</button>
             <button class="secondary" onclick="setCli('git diff')">git diff</button>
@@ -372,14 +349,17 @@
             <button id="cliRunBtn" onclick="runCli()">Ausführen</button>
           </div>
         </div>
-
         <div id="cliOutputArea"></div>
       </div>
     </section>
   </main>
 
   <script>
+    const HARDCODED_DIR = "C:\\dev\\Sepp";
     const chatHistory = [];
+
+    document.getElementById("cfgDir").value = HARDCODED_DIR;
+    document.getElementById("agentDir").value = HARDCODED_DIR;
 
     function switchTab(name) {
       document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
@@ -388,13 +368,16 @@
 
     async function loadAll() {
       try {
-        const cfg = await (await fetch("/api/config")).json();
+        const res = await fetch("/api/config");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const cfg = await res.json();
         document.getElementById("cfgBaseUrl").value = cfg.base_url || "";
         document.getElementById("cfgModel").value = cfg.model || "";
-        document.getElementById("cfgDir").value = cfg.directory || "";
+        document.getElementById("cfgDir").value = HARDCODED_DIR;
         document.getElementById("keyBadge").textContent = cfg.api_key_set ? "(gesetzt)" : "(fehlt!)";
+        document.getElementById("globalInfo").textContent = "Backend verbunden";
       } catch (e) {
-        document.getElementById("globalInfo").textContent = "Fehler beim Laden der Config";
+        document.getElementById("globalInfo").innerHTML = `<span class="err-text">Backend nicht erreichbar (${e.message})</span>`;
       }
 
       try {
@@ -410,7 +393,7 @@
       const payload = {
         base_url: document.getElementById("cfgBaseUrl").value.trim(),
         model: document.getElementById("cfgModel").value.trim(),
-        directory: document.getElementById("cfgDir").value.trim(),
+        directory: HARDCODED_DIR,
       };
       const key = document.getElementById("cfgApiKey").value.trim();
       if (key) payload.api_key = key;
@@ -532,19 +515,25 @@
 
     async function runAgentLoop() {
       const task = document.getElementById("agentTask").value.trim();
-      const target_rel_path = document.getElementById("agentTarget").value.trim() || "app.py";
-      const rawCmds = document.getElementById("agentCmds").value.trim();
-      const extra_commands = rawCmds ? rawCmds.split("\n").map(s => s.trim()).filter(Boolean) : [];
+      const hint_files = document.getElementById("agentHints").value
+        .split(",").map(s => s.trim()).filter(Boolean);
+      const extra_commands = document.getElementById("agentCmds").value
+        .split(",").map(s => s.trim()).filter(Boolean);
 
       if (!task) return;
       const res = await fetch("/api/agent/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ task, target_rel_path, extra_commands }),
+        body: JSON.stringify({
+          task,
+          target_dir: HARDCODED_DIR,
+          hint_files,
+          extra_commands,
+        }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        document.getElementById("agentStatusText").innerHTML = `<span class="err-text">${err.detail || "Start fehlgeschlagen"}</span>`;
+        document.getElementById("agentStatusText").innerHTML = `<span class="err-text">Fehler (${res.status}): ${err.detail || "Start fehlgeschlagen"}</span>`;
         return;
       }
       pollAgentStatus();
@@ -552,7 +541,9 @@
 
     async function pollAgentStatus() {
       try {
-        const st = await (await fetch("/api/agent/status")).json();
+        const res = await fetch("/api/agent/status");
+        if (!res.ok) return;
+        const st = await res.json();
         const btn = document.getElementById("agentRunBtn");
         const statusEl = document.getElementById("agentStatusText");
         btn.disabled = !!st.running;
