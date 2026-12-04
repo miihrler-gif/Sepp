@@ -248,9 +248,10 @@ def call_builder(
                     "bearbeiten oder neu anlegen. Antworte IMMER mit mindestens einem Dateiblock im exakten Format:\n"
                     "=== FILE: relativer/pfad.ext ===\n"
                     "```\n"
-                    "<vollständiger oder aktualisierter Dateiinhalt>\n"
+                    "<vollständiger Dateiinhalt ohne Auslassungen>\n"
                     "```\n"
-                    "Gib keine Antwort ohne diesen Block ab. Halte dich kurz und ändere nur das Nötige."
+                    "WICHTIG: Schreibe niemals Platzhalter wie '# implementation omitted', '# unchanged' oder 'pass' "
+                    "anstelle von bestehendem Code. Gib jede bearbeitete Datei vollständig und lauffähig aus."
                 ),
             },
             {
