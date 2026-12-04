@@ -1,14 +1,18 @@
 """
-Prototyping Builder -> CLI/Test-Loop (max. 3 Versuche, ohne Supervisor).
-Erlaubt Änderungen an Dateien innerhalb des Projektverzeichnisses
-(außer .venv, venv, env, .env, __pycache__, .git, .pytest_cache, data, node_modules).
+Prototyping Builder -> CLI/Smoke-Start-Loop (max. 3 Versuche, ohne Supervisor).
+Startet die aktualisierte App nach den Checks kurz auf einem separaten Port (Standard: 8001),
+prüft ob sie ohne Startup-Fehler hochkommt, und beendet den Test-Prozess wieder.
 """
 import difflib
 import json
 import os
 import re
+import socket
+import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from openai import OpenAI
@@ -21,6 +25,9 @@ REQ_FILE = BASE / "requirements.md"
 MAX_ATTEMPTS = 3
 MAX_CONTEXT_LINES = 220
 MAX_FILE_LIST = 25
+SMOKE_PORT = 8001
+SMOKE_STARTUP_TIMEOUT_SEC = 10.0
+
 ALLOWED_EXECUTABLES = {"python", "python.exe", "pytest", "git", "npm", "node"}
 IGNORED_DIRS = {
     ".venv",
@@ -61,7 +68,7 @@ def load_requirements() -> str:
     if REQ_FILE.exists():
         return REQ_FILE.read_text(encoding="utf-8")[:1500]
     return (
-        "- Code muss syntaktisch gültig sein und bestehende Funktionen nicht brechen.\n"
+        "- Code muss syntaktisch gültig sein und die App muss ohne Startup-Fehler starten.\n"
         "- Änderungen sollen innerhalb des Projektverzeichnisses bleiben.\n"
     )
 
@@ -115,9 +122,7 @@ def _normalize_code(code: str) -> str:
 
 
 def extract_file_blocks(raw: str, fallback_rel_path: str = "app.py") -> dict[str, str]:
-    """
-    Extrahiert Dateiblöcke aus Builder-Antworten, auch wenn das schließende ``` fehlt.
-    """
+    """Extrahiert Dateiblöcke aus Builder-Antworten, auch wenn das schließende ``` fehlt."""
     if not raw or not raw.strip():
         return {}
 
@@ -160,12 +165,101 @@ def extract_file_blocks(raw: str, fallback_rel_path: str = "app.py") -> dict[str
     return {}
 
 
+def _is_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _http_ok(url: str, timeout: float = 1.0) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return 200 <= resp.status < 500
+    except urllib.error.HTTPError as exc:
+        # 404/401/etc. heißt Server läuft, aber kein 5xx-Crash
+        return exc.code < 500
+    except Exception:
+        return False
+
+
+def run_app_smoke_test(
+    allowed_root: Path = BASE,
+    port: int = SMOKE_PORT,
+    timeout_sec: float = SMOKE_STARTUP_TIMEOUT_SEC,
+) -> tuple[bool, str]:
+    """
+    Startet die App temporär auf `port` (z. B. 8001) und prüft, ob sie ohne Absturz startet.
+    Beendet den Test-Prozess danach zuverlässig.
+    """
+    app_file = allowed_root / "app.py"
+    if not app_file.is_file():
+        return False, f"[SMOKE-START] app.py nicht gefunden unter {app_file}"
+
+    # Startet Uvicorn direkt auf dem alternativen Port, ohne den bestehenden Server auf 8000 zu stören
+    # und ohne beim Testen automatisch ein Browserfenster zu öffnen.
+    bootstrap_code = (
+        "import os, uvicorn; "
+        "import app as app_mod; "
+        f"uvicorn.run(app_mod.app, host='127.0.0.1', port={int(port)}, log_level='warning')"
+    )
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", bootstrap_code],
+        cwd=str(allowed_root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+
+    deadline = time.monotonic() + timeout_sec
+    started_ok = False
+    reason = ""
+
+    try:
+        while time.monotonic() < deadline:
+            exit_code = proc.poll()
+            if exit_code is not None:
+                out, err = proc.communicate(timeout=3)
+                combined = "\n".join(p.strip() for p in (out, err) if p and p.strip())
+                reason = f"Prozess vorzeitig beendet (exit={exit_code}).\n{combined}"
+                break
+
+            if _is_port_open("127.0.0.1", port) and _http_ok(f"[http://127.0.0.1](http://127.0.0.1):{port}/api/config"):
+                started_ok = True
+                reason = f"App erfolgreich auf [http://127.0.0.1](http://127.0.0.1):{port} gestartet."
+                break
+
+            time.sleep(0.25)
+
+        if not started_ok and not reason:
+            reason = f"Timeout ({timeout_sec}s): App hat auf Port {port} nicht rechtzeitig geantwortet."
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+
+    status_tag = "ok=True" if started_ok else "ok=False"
+    return started_ok, sanitize_output(f"[SMOKE-START port={port} | {status_tag}]\n{reason}")
+
+
 def run_cli_checks(
     modified_files: list[Path],
     allowed_root: Path = BASE,
     extra_commands: list[str | list[str]] | None = None,
+    run_smoke_start: bool = True,
 ) -> tuple[bool, str]:
-    """Prüft alle geänderten .py-Dateien per py_compile sowie optionale Zusatzbefehle."""
+    """Prüft .py-Dateien per py_compile, optionale Zusatzbefehle und startet die App testweise."""
     commands: list[str | list[str]] = []
     for f in modified_files:
         if f.suffix.lower() == ".py":
@@ -174,9 +268,6 @@ def run_cli_checks(
 
     if extra_commands:
         commands.extend(extra_commands)
-
-    if not commands:
-        return True, "[Keine CLI-Checks nötig – keine .py-Dateien oder Zusatzbefehle angegeben]"
 
     sections: list[str] = []
     all_ok = True
@@ -200,6 +291,15 @@ def run_cli_checks(
         if not res.ok:
             all_ok = False
             break
+
+    if all_ok and run_smoke_start:
+        smoke_ok, smoke_log = run_app_smoke_test(allowed_root=allowed_root, port=SMOKE_PORT)
+        sections.append(smoke_log)
+        if not smoke_ok:
+            all_ok = False
+
+    if not sections:
+        return True, "[Keine Checks ausgeführt]"
 
     return all_ok, sanitize_output("\n\n".join(sections))
 
@@ -234,7 +334,7 @@ def call_builder(
                     "```\n"
                     "<vollständiger oder aktualisierter Dateiinhalt>\n"
                     "```\n"
-                    "Schreibe lauffähigen Code ohne Auslassungs-Platzhalter."
+                    "Achte darauf, dass die App danach ohne Import- oder Startup-Fehler startet."
                 ),
             },
             {
@@ -279,7 +379,7 @@ def run_loop(
     project_files = list_editable_files(root)
 
     initial_contexts: dict[str, str] = {}
-    for h in (hint_files or ["agent_loop.py"])[:3]:
+    for h in (hint_files or ["app.py"])[:3]:
         try:
             p = resolve_safe_project_file(h, root)
             if p.is_file():
@@ -290,7 +390,7 @@ def run_loop(
             continue
 
     feedback = ""
-    fallback_file = hint_files[0] if hint_files else "agent_loop.py"
+    fallback_file = hint_files[0] if hint_files else "app.py"
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         print(f"\n=== Versuch {attempt}/{MAX_ATTEMPTS} ===")
@@ -332,7 +432,10 @@ def run_loop(
 
         diff_text = "\n".join(diff_parts)
         checks_ok, check_output = run_cli_checks(
-            modified_paths, allowed_root=root, extra_commands=extra_commands
+            modified_paths,
+            allowed_root=root,
+            extra_commands=extra_commands,
+            run_smoke_start=True,
         )
         print(check_output)
 
@@ -363,7 +466,7 @@ def run_loop(
 
 if __name__ == "__main__":
     run_loop(
-        task="Lege eine Datei proto_helper.py mit einer Funktion add_numbers(a, b) an.",
+        task="Prüfe chunk_text: Wenn size <= 0 ist, soll ValueError geworfen werden.",
         target_dir=str(BASE),
-        hint_files=["cli_runner.py"],
+        hint_files=["app.py"],
     )
