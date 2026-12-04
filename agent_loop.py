@@ -240,7 +240,7 @@ def call_supervisor(
             },
             {
                 "role": "user",
-                content": (
+                "content": (
                     f"## Anforderungen\n{requirements}\n\n"
                     f"## Code-Diff\n```diff\n{sanitize_output(diff_text) or '(keine Änderungen)'}\n```\n\n"
                     f"## CLI- und Prüfergebnisse\n{sanitize_output(check_output)}"
