@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from openai import OpenAI
@@ -18,6 +19,8 @@ BASE = DEFAULT_WORKDIR.resolve()
 DATA_CONFIG = BASE / "data" / "config.json"
 REQ_FILE = BASE / "requirements.md"
 MAX_ATTEMPTS = 3
+MAX_CONTEXT_LINES = 220
+MAX_FILE_LIST = 25
 ALLOWED_EXECUTABLES = {"python", "python.exe", "pytest", "git", "npm", "node"}
 IGNORED_DIRS = {
     ".venv",
@@ -45,7 +48,7 @@ def load_llm_settings() -> tuple[str, str, str]:
         or os.environ.get("OPENAI_API_KEY")
         or ""
     )
-    base_url = (cfg.get("base_url") or "https://api.groq.com/openai/v1").strip()
+    base_url = (cfg.get("base_url") or "[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)").strip()
     model = (cfg.get("model") or "openai/gpt-oss-120b").strip()
     if not api_key:
         raise RuntimeError(
@@ -56,7 +59,7 @@ def load_llm_settings() -> tuple[str, str, str]:
 
 def load_requirements() -> str:
     if REQ_FILE.exists():
-        return REQ_FILE.read_text(encoding="utf-8")
+        return REQ_FILE.read_text(encoding="utf-8")[:1500]
     return (
         "- Code muss syntaktisch gültig sein und bestehende Funktionen nicht brechen.\n"
         "- Änderungen sollen innerhalb des Projektverzeichnisses bleiben und sauber nachvollziehbar sein.\n"
@@ -96,36 +99,80 @@ def list_editable_files(allowed_root: Path = BASE) -> list[str]:
     return sorted(files)
 
 
+def _trim_lines(content: str, max_lines: int = MAX_CONTEXT_LINES) -> str:
+    lines = content.splitlines()
+    if len(lines) <= max_lines:
+        return content
+    kept = "\n".join(lines[:max_lines])
+    return f"{kept}\n... (gekürzt: {len(lines) - max_lines} weitere Zeilen)"
+
+
+def _normalize_code(code: str) -> str:
+    cleaned = code.lstrip("\r\n")
+    if cleaned and not cleaned.endswith("\n"):
+        cleaned += "\n"
+    return cleaned
+
+
 def extract_file_blocks(raw: str, fallback_rel_path: str = "app.py") -> dict[str, str]:
     """
-    Extrahiert Blöcke der Form:
-    === FILE: pfad/datei.py ===
-    ```...
-    code
-    ```
-    Fällt bei einem einzelnen Codeblock ohne Header auf fallback_rel_path zurück.
+    Extrahiert Dateiblöcke aus Builder-Antworten:
+    1. === FILE: pfad === gefolgt von ```...``` (mit optionalen Leerzeilen dazwischen)
+    2. === FILE: pfad === bis zum nächsten === FILE: ... === oder Ende (auch ohne ```)
+    3. Fallback auf einzelnen ```...```-Block mit fallback_rel_path
     """
+    if not raw or not raw.strip():
+        return {}
+
     updates: dict[str, str] = {}
-    pattern = re.compile(
-        r"===\s*FILE:\s*([^\r\n=]+?)\s*===\s*```[a-zA-Z0-9_-]*\s*\r?\n(.*?)```",
+
+    # Variante 1: === FILE: path === ... ```lang\n...\n```
+    fenced_pattern = re.compile(
+        r"===\s*FILE:\s*([^\r\n=]+?)\s*===[\s\r\n]*```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)```",
         flags=re.DOTALL | re.IGNORECASE,
     )
-    for match in pattern.finditer(raw):
-        rel_path = match.group(1).strip().replace("\\", "/")
-        content = match.group(2).lstrip("\r\n")
-        if content and not content.endswith("\n"):
-            content += "\n"
-        updates[rel_path] = content
+    for match in fenced_pattern.finditer(raw):
+        rel_path = match.group(1).strip().strip("`'\"").replace("\\", "/")
+        if rel_path:
+            updates[rel_path] = _normalize_code(match.group(2))
 
     if updates:
         return updates
 
-    single_fence = re.search(r"```[a-zA-Z0-9_-]*\s*\r?\n(.*?)```", raw, flags=re.DOTALL)
+    # Variante 2: === FILE: path === ohne Codefences bis zum nächsten Header oder Ende
+    header_pattern = re.compile(
+        r"^===\s*FILE:\s*([^\r\n=]+?)\s*===[ \t]*\r?$",
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+    headers = list(header_pattern.finditer(raw))
+    if headers:
+        for idx, h_match in enumerate(headers):
+            rel_path = h_match.group(1).strip().strip("`'\"").replace("\\", "/")
+            start = h_match.end()
+            end = headers[idx + 1].start() if idx + 1 < len(headers) else len(raw)
+            chunk = raw[start:end].strip()
+            # Falls innerhalb des Abschnitts doch ``` steht, inneren Inhalt nehmen
+            inner_fence = re.search(
+                r"```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)```", chunk, flags=re.DOTALL
+            )
+            if inner_fence:
+                chunk = inner_fence.group(1)
+            else:
+                chunk = re.sub(r"^```[a-zA-Z0-9_.-]*[ \t]*\r?\n", "", chunk)
+                chunk = re.sub(r"\r?\n```[ \t]*$", "", chunk)
+            if rel_path and chunk.strip():
+                updates[rel_path] = _normalize_code(chunk)
+        if updates:
+            return updates
+
+    # Variante 3: Einzelner ```...```-Block als Fallback
+    single_fence = re.search(
+        r"```[a-zA-Z0-9_.-]*[ \t]*\r?\n(.*?)```", raw, flags=re.DOTALL
+    )
     if single_fence:
-        content = single_fence.group(1).lstrip("\r\n")
-        if content and not content.endswith("\n"):
-            content += "\n"
-        return {fallback_rel_path.replace("\\", "/"): content}
+        content = single_fence.group(1)
+        if content.strip():
+            return {fallback_rel_path.replace("\\", "/"): _normalize_code(content)}
 
     return {}
 
@@ -184,34 +231,36 @@ def call_builder(
     feedback: str,
 ) -> str:
     ctx_parts: list[str] = []
-    for rel_path, content in file_contexts.items():
-        ctx_parts.append(f"=== FILE: {rel_path} ===\n```\n{content}\n```")
-    ctx_text = "\n\n".join(ctx_parts) if ctx_parts else "(Noch keine Datei-Inhalte geladen)"
+    for rel_path, content in list(file_contexts.items())[:3]:
+        trimmed = _trim_lines(content, MAX_CONTEXT_LINES)
+        ctx_parts.append(f"=== FILE: {rel_path} ===\n```\n{trimmed}\n```")
+    ctx_text = "\n\n".join(ctx_parts) if ctx_parts else "(Keine Datei-Inhalte geladen)"
+    trimmed_feedback = sanitize_output(feedback)[:1800] if feedback else "Keines (erster Versuch)"
 
     resp = client.chat.completions.create(
         model=model,
-        max_tokens=6000,
+        max_tokens=3500,
         messages=[
             {
                 "role": "system",
                 "content": (
-                    "Du bist ein präziser Coding-Builder. Du darfst alle Dateien im Projektverzeichnis "
-                    "bearbeiten oder neu anlegen. Gib jede geänderte/neue Datei vollständig in diesem Format aus:\n"
+                    "Du bist ein präziser Coding-Builder. Du darfst Dateien im Projektverzeichnis "
+                    "bearbeiten oder neu anlegen. Antworte IMMER mit mindestens einem Dateiblock im exakten Format:\n"
                     "=== FILE: relativer/pfad.ext ===\n"
-                    "```sprache\n"
-                    "<vollständiger Dateiinhalt>\n"
                     "```\n"
-                    "Halte alle Anforderungen strikt ein und mache nur notwendige Änderungen."
+                    "<vollständiger oder aktualisierter Dateiinhalt>\n"
+                    "```\n"
+                    "Gib keine Antwort ohne diesen Block ab. Halte dich kurz und ändere nur das Nötige."
                 ),
             },
             {
                 "role": "user",
                 "content": (
                     f"## Anforderungen\n{requirements}\n\n"
-                    f"## Verfügbare Dateien im Verzeichnis\n{', '.join(project_files[:80])}\n\n"
-                    f"## Konkrete Aufgabe\n{task}\n\n"
-                    f"## Bisheriges Feedback / CLI-Ergebnisse\n{sanitize_output(feedback) or 'Keines (erster Versuch)'}\n\n"
-                    f"## Relevante aktuelle Dateien\n{ctx_text}"
+                    f"## Dateien im Verzeichnis\n{', '.join(project_files[:MAX_FILE_LIST])}\n\n"
+                    f"## Aufgabe\n{task}\n\n"
+                    f"## Bisheriges Feedback\n{trimmed_feedback}\n\n"
+                    f"## Aktuelle Datei-Auszüge\n{ctx_text}"
                 ),
             },
         ],
@@ -226,14 +275,17 @@ def call_supervisor(
     diff_text: str,
     check_output: str,
 ) -> tuple[bool, str]:
+    trimmed_diff = sanitize_output(diff_text)[:2500] or "(keine Änderungen)"
+    trimmed_checks = sanitize_output(check_output)[:1500]
+
     resp = client.chat.completions.create(
         model=model,
-        max_tokens=1000,
+        max_tokens=600,
         messages=[
             {
                 "role": "system",
                 "content": (
-                    "Du bist ein strenger Supervisor. Prüfe Diff und CLI-/Testergebnisse gegen die Anforderungen. "
+                    "Du bist ein strenger Supervisor. Prüfe Diff und CLI-Ergebnisse gegen die Anforderungen. "
                     "Beginne die erste Zeile zwingend mit VERDICT: PASS oder VERDICT: FAIL. "
                     "Danach nenne kurz und konkret die Gründe oder Nachbesserungspunkte."
                 ),
@@ -242,8 +294,8 @@ def call_supervisor(
                 "role": "user",
                 "content": (
                     f"## Anforderungen\n{requirements}\n\n"
-                    f"## Code-Diff\n```diff\n{sanitize_output(diff_text) or '(keine Änderungen)'}\n```\n\n"
-                    f"## CLI- und Prüfergebnisse\n{sanitize_output(check_output)}"
+                    f"## Code-Diff\n```diff\n{trimmed_diff}\n```\n\n"
+                    f"## CLI-Ergebnisse\n{trimmed_checks}"
                 ),
             },
         ],
@@ -271,7 +323,7 @@ def run_loop(
     project_files = list_editable_files(root)
 
     initial_contexts: dict[str, str] = {}
-    for h in (hint_files or ["app.py", "cli_runner.py", "static/index.html"]):
+    for h in (hint_files or ["agent_loop.py"])[:3]:
         try:
             p = resolve_safe_project_file(h, root)
             if p.is_file():
@@ -282,7 +334,7 @@ def run_loop(
             continue
 
     feedback = ""
-    fallback_file = hint_files[0] if hint_files else "app.py"
+    fallback_file = hint_files[0] if hint_files else "agent_loop.py"
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         print(f"\n=== Versuch {attempt}/{MAX_ATTEMPTS} ===")
@@ -345,6 +397,8 @@ def run_loop(
                 p.write_text(old_c, encoding="utf-8")
 
         feedback = f"CLI-Checks OK: {checks_ok}\n{check_output}\n\nSupervisor:\n{sup_report}"
+        if attempt < MAX_ATTEMPTS:
+            time.sleep(3)
 
     print(
         f"\nABBRUCH nach {MAX_ATTEMPTS} Versuchen. Alle Änderungen wurden zurückgesetzt."
